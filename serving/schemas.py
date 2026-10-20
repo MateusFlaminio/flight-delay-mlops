@@ -27,20 +27,6 @@ class FlightRecord(BaseModel):
         ..., ge=0, description="Scheduled elapsed time in minutes"
     )
     DISTANCE: float = Field(..., ge=0, description="Distance in miles")
-    ARR_DELAY: float = Field(..., description="Arrival delay in minutes")
-    CANCELLED: int = Field(..., ge=0, le=1, description="Cancellation status (0 or 1)")
-    DIVERTED: int = Field(..., ge=0, le=1, description="Diversion status (0 or 1)")
-    DEP_TIME: float = Field(
-        ..., ge=0, description="Actual departure time in HHMM format"
-    )
-    DEP_DELAY: int = Field(
-        ...,
-        description="Difference in minutes between scheduled and actual departure time. Early departures show negative numbers.",
-    )
-    DEP_DELAY_NEW: int = Field(
-        ...,
-        description="Difference in minutes between scheduled and actual departure time. Early departures set to 0.",
-    )
 
 
 class BatchInferenceRequest(BaseModel):
