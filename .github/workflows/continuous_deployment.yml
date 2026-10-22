@@ -1,0 +1,42 @@
+name: MLOps CD (Deployment)
+
+on:
+  workflow_run:
+    workflows: ["MLOps CD (Delivery + Staging)"]
+    branches: [ main ]
+    types:
+      - completed
+  workflow_dispatch: # allows manual triggering of the pipeline
+
+jobs:
+  deploy:
+    name: Continuous Deployment to VM2
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: [self-hosted, vm2]
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull and Deploy Production Stack
+        run: |
+          echo "Pulling production image on VM2..."
+          docker compose -f infrastructure/vm2_production/docker-compose.yml pull serving-api
+          echo "Starting production containers on VM2..."
+          docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --remove-orphans
+
+      - name: Verify Live Service Health
+        run: |
+          sleep 10
+          curl -f http://localhost:8000/health || (echo "Production health check failed!" && exit 1)
+          echo "Production deployment on VM2 verified!"
