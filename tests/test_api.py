@@ -1,6 +1,7 @@
 """API related tests."""
 
 from fastapi.testclient import TestClient
+
 from serving.app import app
 
 client = TestClient(app)
