@@ -20,9 +20,6 @@ class FlightRecord(BaseModel):
         ..., ge=0, le=2400, description="Scheduled departure time"
     )
     CRS_ARR_TIME: int = Field(..., ge=0, le=2400, description="Scheduled arrival time")
-    CRS_ELAPSED_TIME: float = Field(
-        ..., ge=0, description="Scheduled elapsed time in minutes"
-    )
     DISTANCE: float = Field(..., ge=0, description="Distance in miles")
 
 
