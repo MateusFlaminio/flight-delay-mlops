@@ -20,18 +20,15 @@ def test_health_check() -> None:
 
 def valid_flight_record() -> dict[str, object]:
     return {
+        "DAY_OF_WEEK": 1,
         "FL_DATE": "2024-01-15",
         "OP_UNIQUE_CARRIER": "AA",
-        "OP_CARRIER_FL_NUM": "1234",
-        "TAIL_NUM": "N123AA",
         "ORIGIN": "JFK",
+        "ORIGIN_CITY_NAME": "New York, NY",
         "DEST": "LAX",
-        "ORIGIN_STATE_ABR": "NY",
-        "DEST_STATE_ABR": "CA",
+        "DEST_CITY_NAME": "Los Angeles, CA",
         "CRS_DEP_TIME": 800,
         "CRS_ARR_TIME": 1100,
-        "DEP_TIME_BLK": "0800-0859",
-        "ARR_TIME_BLK": "1100-1159",
         "CRS_ELAPSED_TIME": 360.0,
         "DISTANCE": 2475.0,
     }
@@ -39,6 +36,7 @@ def valid_flight_record() -> dict[str, object]:
 
 def test_valid_payload_parses_into_batch_inference_request() -> None:
     payload = {"instances": [valid_flight_record()]}
+    payload["instances"][0]["EXTRA_FIELD"] = "This field should be ignored"
 
     request = BatchInferenceRequest.model_validate(payload)
 
