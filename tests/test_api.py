@@ -15,7 +15,6 @@ def valid_flight_record() -> dict[str, object]:
         "DEST_CITY_NAME": "Los Angeles, CA",
         "CRS_DEP_TIME": 800,
         "CRS_ARR_TIME": 1100,
-        "CRS_ELAPSED_TIME": 360.0,
         "DISTANCE": 2475.0,
     }
 
