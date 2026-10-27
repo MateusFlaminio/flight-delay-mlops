@@ -17,8 +17,8 @@ SEVERE = 3
 
 # New encoding for the arrival delay data
 DELAY_CLASS_BY_GROUP = {
-    -2: EARLY,
-    -1: EARLY,
+    -2: ON_TIME,
+    -1: ON_TIME,
     0: ON_TIME,
     1: MODERATE,
     2: MODERATE,

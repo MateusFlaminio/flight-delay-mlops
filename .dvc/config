@@ -1,4 +1,5 @@
 [core]
-    remote = my_gdrive
-['remote "my_gdrive"']
-    url = gdrive://1Tl-PHSf3ZvaRHthGJsSYctrFM4eyNDfQ
+    remote = r2_remote
+['remote "r2_remote"']
+    url = s3://dvc-laia
+    endpointurl = https://ae7c7cefa83382a909a21ad16929802a.r2.cloudflarestorage.com
