@@ -65,6 +65,7 @@ def filter_valid_flights(flights):
 
     kept = flights.loc[keep].copy()
     kept[TARGET_COLUMN] = delay_class[keep].to_numpy(dtype="int8")
+    kept = kept.drop(columns=["CANCELLED", "DIVERTED"])
     return kept
 
 def preprocess_file(raw_path, output_path, chunksize=250_000):
