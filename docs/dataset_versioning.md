@@ -44,4 +44,6 @@ Fields:
 
 ARR_DELAY_CLASS -> based on ARR_DELAY_GROUP, converted the different groups in the ones required by the project
 
-v2 - EARLY flights in the ARR_DELAY_CLASS are also considered ON_TIME
+v2 
+- EARLY flights in the ARR_DELAY_CLASS are also considered ON_TIME
+- Dropped columns CANCELLED and DIVERTED
