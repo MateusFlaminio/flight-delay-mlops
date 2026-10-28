@@ -13,7 +13,6 @@ env:
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
-  SERVING_IMAGE_NAME: ${{ vars.REGISTRY }}/${{ github.repository_owner }}/pasteldedata-flight-delay-app
 
 jobs:
   train-model:
@@ -26,6 +25,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Set lowercase image repository
+        run: |
+          repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -71,7 +75,7 @@ jobs:
       #       uv run python src/models/train.py --commit_sha $COMMIT_SHA --mlflow_model_name $MLFLOW_MODEL_NAME --mlflow_experiment_name $MLFLOW_EXPERIMENT_NAME --mlflow_tracking_uri $MLFLOW_TRACKING_URI
 
       - name: Pull serving image
-        run: docker pull ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.event.workflow_run.head_sha || github.sha }}
+        run: docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
 
       - name: Run serving container
         env:
@@ -87,7 +91,7 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-            ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.event.workflow_run.head_sha || github.sha }}
+            "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
 
           sleep 10
 
@@ -111,8 +115,8 @@ jobs:
       - name: Push Staging Serving Image
         if: success()
         run: |
-          docker tag ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.event.workflow_run.head_sha || github.sha }} ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
-          docker push ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
+          docker tag "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}" "${IMAGE_REPOSITORY}:staging"
+          docker push "${IMAGE_REPOSITORY}:staging"
 
       - name: Remove serving container
         if: always()

@@ -26,6 +26,11 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
+      - name: Set lowercase image repository
+        run: |
+          repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -48,7 +53,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull serving image
-        run: docker pull ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
+        run: docker pull "${IMAGE_REPOSITORY}:staging"
 
       - name: Run serving container
         env:
@@ -64,7 +69,7 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-            ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
+            "${IMAGE_REPOSITORY}:staging"
           sleep 10
 
       - name: Verify staging service health
@@ -77,8 +82,8 @@ jobs:
 
       - name: Push serving image to production
         run: |
-          docker tag ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
-          docker push ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
+          docker tag "${IMAGE_REPOSITORY}:staging" "${IMAGE_REPOSITORY}:production"
+          docker push "${IMAGE_REPOSITORY}:production"
 
       - name: Remove serving container
         if: always()
