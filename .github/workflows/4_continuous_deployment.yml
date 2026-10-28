@@ -1,21 +1,25 @@
-name: MLOps CD (Deployment)
+
+name: 4 - MLOps Continuous Deployment
 
 on:
   workflow_run:
-    workflows: ["MLOps CD (Delivery + Staging)"]
+    workflows: ["3 - MLOps Continuous Staging"]
     branches: [ main ]
     types:
       - completed
   workflow_dispatch: # allows manual triggering of the pipeline
 
+env:
+  REGISTRY: ${{ vars.REGISTRY }}
+  MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+  MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+
 jobs:
-  deploy:
-    name: Continuous Deployment to VM2
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: [self-hosted, VM2]
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    runs-on: [self-hosted, vm2]
-    permissions:
-      contents: read
-      packages: read
 
     steps:
       - name: Check out repository
@@ -24,14 +28,16 @@ jobs:
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull and Deploy Production Stack
         run: |
+          export IMAGE_REPOSITORY="${REGISTRY}/${GITHUB_REPOSITORY}/serving"
           echo "Pulling production image on VM2..."
           docker compose -f infrastructure/vm2_production/docker-compose.yml pull serving-api
+          docker compose -f infrastructure/vm2_production/docker-compose.yml down --remove-orphans
           echo "Starting production containers on VM2..."
           docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --remove-orphans
 

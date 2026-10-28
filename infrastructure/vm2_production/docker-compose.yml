@@ -1,6 +1,6 @@
 services:
   serving-api:
-    image: ghcr.io/mateusflaminio/pasteldedata-flight-delay-app:production
+    image: ${IMAGE_REPOSITORY}:production
     build:
       context: ../..
       dockerfile: serving/Dockerfile
@@ -12,7 +12,7 @@ services:
       - API_HOST=0.0.0.0
       - API_PORT=8000
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 10s
       retries: 3

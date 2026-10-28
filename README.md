@@ -21,6 +21,16 @@ To sync without development dependencies:
 uv sync --no-dev
 ```
 
+Install the Git hooks after syncing dependencies:
+```bash
+uv run pre-commit install
+```
+
+The hooks format staged Python files with Ruff and apply safe Ruff lint fixes before each commit. To run them manually:
+```bash
+uv run pre-commit run --all-files
+```
+
 ### Run Commands
 - **Linting and code quality:**
   ```bash
