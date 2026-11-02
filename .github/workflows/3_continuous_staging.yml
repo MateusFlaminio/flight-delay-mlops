@@ -1,0 +1,90 @@
+name: 3 - MLOps Continuous Staging
+
+on:
+  workflow_run:
+    workflows: ["2 - MLOps Continuous Delivery"]
+    branches: [ main, dev ]
+    types:
+      - completed
+  workflow_dispatch:
+
+env:
+  REGISTRY: ${{ vars.REGISTRY }}
+  MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+  MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+
+jobs:
+  stage-tests:
+    name: Stage Tests
+    runs-on: [self-hosted, VM1]
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Set lowercase image repository
+        run: |
+          repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: 3.14
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          version: "latest"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull serving image
+        run: docker pull "${IMAGE_REPOSITORY}:staging"
+
+      - name: Run serving container
+        env:
+          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          #MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
+          #MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
+          MODEL_ALIAS: ${{ github.event.workflow_run.head_sha || github.sha }}
+          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+        run: |
+          docker run -d \
+            --name serving-app \
+            -p 8080:8000 \
+            -e MLFLOW_TRACKING_URI \
+            -e MODEL_ALIAS \
+            -e MLFLOW_MODEL_NAME \
+            "${IMAGE_REPOSITORY}:staging"
+          sleep 10
+
+      - name: Verify staging service health
+        run: curl -f http://localhost:8080/health
+
+      # - name: Promote model to production
+      #   run: |
+      #     echo "Promoting model to production..."
+      #     # Add your model promotion logic here
+
+      - name: Push serving image to production
+        run: |
+          docker tag "${IMAGE_REPOSITORY}:staging" "${IMAGE_REPOSITORY}:production"
+          docker push "${IMAGE_REPOSITORY}:production"
+
+      - name: Remove serving container
+        if: always()
+        run: docker rm -f serving-app || true
