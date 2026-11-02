@@ -17,15 +17,15 @@
 *Per project policy, every PR requires at least 1 approving review from an assigned teammate in an adjacent domain:*
 
 - **Author (Primary Owner):** 
-  - [ ] Member 1: Data & Feature Engineering Lead
-  - [ ] Member 2: ML Modeling & Experiment Tracking Lead
-  - [ ] Member 3: MLOps Infra, Serving & CI/CD Lead
-  - [ ] Member 4: Observability, Drift & CT Lead
+  - [ ] Ulisses: Data & Feature Engineering Lead
+  - [ ] José: ML Modeling & Experiment Tracking Lead
+  - [ ] Mateus: MLOps Infra, Serving & CI/CD Lead
+  - [ ] Daniel: Observability, Drift & CT Lead
 - **Required Reviewer (Cross-Review Role):**
-  - [ ] Member 1 (reviews Member 2 - Model Training & Preprocessing Integration)
-  - [ ] Member 2 (reviews Member 1 - Data/DVC & Retraining Logic)
-  - [ ] Member 3 (reviews all PRs impacting repo structure, tests, Docker)
-  - [ ] Member 4 (reviews Member 3 - API Instrumentation & Member 2 - Promotion Criteria)
+  - [ ] Ulisses (reviews José - Model Training & Preprocessing Integration)
+  - [ ] José (reviews Ulisses - Data/DVC & Retraining Logic)
+  - [ ] Mateus (reviews all PRs impacting repo structure, tests, Docker)
+  - [ ] Daniel (reviews Mateus - API Instrumentation & José - Promotion Criteria)
 
 ---
 

@@ -10,8 +10,8 @@ stages:
       size: 329727612
     - path: src/data/preprocess.py
       hash: md5
-      md5: 1b1fd8a85f41229d1c0fa58b4fe0006d
-      size: 4106
+      md5: 4a78e96f488e3f1f3d44c398456cdd5a
+      size: 4144
     outs:
     - path: data/processed/flights_clean.parquet
       hash: md5
