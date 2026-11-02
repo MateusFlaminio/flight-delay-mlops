@@ -1,0 +1,8 @@
+stages:
+  preprocess:
+    cmd: python src/data/preprocess.py data/raw/bts_22_23.csv data/processed/flights_clean.parquet
+    deps:
+      - src/data/preprocess.py
+      - data/raw/bts_22_23.csv
+    outs:
+      - data/processed/flights_clean.parquet

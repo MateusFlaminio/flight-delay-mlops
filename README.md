@@ -38,3 +38,31 @@ uv sync --no-dev
   ```bash
   uv run ipython kernel install --user --name=flight-delay-mlops
   ```
+
+### DVC Quick Guide
+
+To set up DVC locally, run the following commands. This generates a `.dvc/config.local` file containing your local credentials, which should not be committed to Git:
+
+```bash
+dvc remote modify --local r2_remote access_key_id ACCESS_KEY_ID
+dvc remote modify --local r2_remote secret_access_key SECRET_ACCESS_KEY
+```
+
+* **Pull the dataset:**
+```bash
+dvc pull
+```
+
+* **Push a new dataset version:**
+```bash
+dvc push
+```
+
+* **Run the pipeline:**
+```bash
+dvc repro
+```
+
+
+* **Modify the pipeline:** Update the definitions directly in `dvc.yaml`.
+* **Version control:** Always commit changes to `.dvc/config`, `dvc.yaml`, and `dvc.lock` to Git.+
