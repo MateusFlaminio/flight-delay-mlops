@@ -65,4 +65,4 @@ dvc repro
 
 
 * **Modify the pipeline:** Update the definitions directly in `dvc.yaml`.
-* **Version control:** Always commit changes to `.dvc/config`, `dvc.yaml`, and `dvc.lock` to Git.+
+* **Version control:** Always commit changes to `.dvc/config`, `dvc.yaml`, and `dvc.lock` to Git.
