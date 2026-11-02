@@ -1,6 +1,6 @@
 services:
   serving-api:
-    image: ${IMAGE_REPOSITORY}:production
+    image: ${IMAGE_REPOSITORY:-flight-delay-api}:production
     build:
       context: ../..
       dockerfile: serving/Dockerfile
@@ -17,3 +17,51 @@ services:
       timeout: 10s
       retries: 3
       start_period: 15s
+    networks:
+      - mlops_network
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    networks:
+      - mlops_network
+    restart: unless-stopped
+    depends_on:
+      - serving-api
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=pastel_de_data_secure # Change this for production
+    networks:
+      - mlops_network
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+
+# Shared network and volume definitions
+networks:
+  mlops_network:
+    driver: bridge
+
+volumes:
+  prometheus_data:
+  grafana_data:
