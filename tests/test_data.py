@@ -1,6 +1,13 @@
 import pandas as pd
 import pytest
-from src.data.preprocess import validate_raw_columns, filter_valid_flights, REQUIRED_RAW_COLUMNS, TARGET_COLUMN
+
+from src.data.preprocess import (
+    REQUIRED_RAW_COLUMNS,
+    TARGET_COLUMN,
+    filter_valid_flights,
+    validate_raw_columns,
+)
+
 
 def test_validate_raw_columns_success():
     """Test that validation passes when all required columns are present."""
@@ -8,11 +15,13 @@ def test_validate_raw_columns_success():
     # Should execute without raising an error
     validate_raw_columns(df)
 
+
 def test_validate_raw_columns_failure():
     """Test that validation raises a ValueError when columns are missing."""
-    df = pd.DataFrame(columns=["DAY_OF_WEEK", "FL_DATE"]) # Missing most columns
+    df = pd.DataFrame(columns=["DAY_OF_WEEK", "FL_DATE"])  # Missing most columns
     with pytest.raises(ValueError, match="missing required column"):
         validate_raw_columns(df)
+
 
 def test_filter_valid_flights():
     """Test that cancelled/diverted flights are filtered out and targets are mapped correctly."""
@@ -28,14 +37,14 @@ def test_filter_valid_flights():
         "DEP_DELAY_GROUP": [0.0, 1.0],
         "CRS_ARR_TIME": [1200, 1300],
         "ARR_DELAY_GROUP": [0.0, 4.0],  # 0 -> ON_TIME (1), 4 -> SEVERE (3)
-        "CANCELLED": [0.0, 1.0],        # Second row is cancelled (should be dropped)
+        "CANCELLED": [0.0, 1.0],  # Second row is cancelled (should be dropped)
         "DIVERTED": [0.0, 0.0],
-        "DISTANCE": [2400.0, 2450.0]
+        "DISTANCE": [2400.0, 2450.0],
     }
-    
+
     df = pd.DataFrame(data)
     cleaned_df = filter_valid_flights(df)
-    
+
     # Only the first row should be kept (second is cancelled)
     assert len(cleaned_df) == 1
     assert TARGET_COLUMN in cleaned_df.columns
