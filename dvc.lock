@@ -1,0 +1,19 @@
+schema: '2.0'
+stages:
+  preprocess:
+    cmd: python src/data/preprocess.py data/raw/bts_22_23.csv 
+      data/processed/flights_clean.parquet
+    deps:
+    - path: data/raw/bts_22_23.csv
+      hash: md5
+      md5: 1ba2ba7af677a075e32bae64d3577572
+      size: 329727612
+    - path: src/data/preprocess.py
+      hash: md5
+      md5: 4a78e96f488e3f1f3d44c398456cdd5a
+      size: 4144
+    outs:
+    - path: data/processed/flights_clean.parquet
+      hash: md5
+      md5: b15ad084a62956fe363d7d63da4679f6
+      size: 24940754

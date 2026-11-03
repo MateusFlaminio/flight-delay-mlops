@@ -1,7 +1,21 @@
+"""API related tests."""
+
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from serving.app import app
 from serving.schemas import BatchInferenceRequest
+
+client = TestClient(app)
+
+
+def test_health_check() -> None:
+    """Ensure the health endpoint returns 200 OK and healthy status."""
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "healthy"}
 
 
 def valid_flight_record() -> dict[str, object]:
