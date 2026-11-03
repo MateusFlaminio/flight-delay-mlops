@@ -103,7 +103,7 @@ jobs:
       - name: Run functional and shadow tests
         run: |
           echo "Verifying serving endpoint response..."
-          curl -f --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/health
+          curl -f --retry 10 --retry-all-errors --retry-delay 3 http://localhost:8080/health
 
       - name: Show logs on failure
         if: failure()
