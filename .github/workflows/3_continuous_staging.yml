@@ -14,6 +14,14 @@ env:
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
 
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: vm1-staging
+  cancel-in-progress: false
+
 jobs:
   stage-tests:
     name: Stage Tests
@@ -31,20 +39,6 @@ jobs:
           repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: 3.14
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          version: "latest"
-
-      - name: Install dependencies
-        run: uv sync --frozen
-
       - name: Log in to Container Registry
         uses: docker/login-action@v3
         with:
@@ -53,7 +47,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull serving image
-        run: docker pull "${IMAGE_REPOSITORY}:staging"
+        run: docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
 
       - name: Run serving container
         env:
@@ -69,21 +63,15 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-            "${IMAGE_REPOSITORY}:staging"
-          sleep 10
+            "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
 
       - name: Verify staging service health
-        run: curl -f http://localhost:8080/health
+        run: curl -f --retry 10 --retry-connrefused --retry-delay 3 http://localhost:8080/health
 
       # - name: Promote model to production
       #   run: |
       #     echo "Promoting model to production..."
       #     # Add your model promotion logic here
-
-      - name: Push serving image to production
-        run: |
-          docker tag "${IMAGE_REPOSITORY}:staging" "${IMAGE_REPOSITORY}:production"
-          docker push "${IMAGE_REPOSITORY}:production"
 
       - name: Remove serving container
         if: always()
