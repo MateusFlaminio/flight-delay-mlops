@@ -1,0 +1,4 @@
+FROM ghcr.io/mlflow/mlflow:latest
+
+# Install Psycopg with bundled native support for PostgreSQL
+RUN pip install --no-cache-dir "psycopg[binary]"

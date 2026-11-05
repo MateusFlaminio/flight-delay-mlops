@@ -76,3 +76,29 @@ dvc repro
 
 * **Modify the pipeline:** Update the definitions directly in `dvc.yaml`.
 * **Version control:** Always commit changes to `.dvc/config`, `dvc.yaml`, and `dvc.lock` to Git.
+
+
+### VM1: MLflow Tracking
+VM1 hosts the MLflow tracking server, Model Registry, PostgreSQL database, and MLflow artifacts.
+
+How to configure and start the services:
+
+```bash
+cd infrastructure/vm1_tracking
+cp .env.example .env
+# Edit .env and set a strong POSTGRES_PASSWORD.
+docker compose up -d --build
+```
+
+The `POSTGRES_DB` value must be the same database name used by both services. Check the deployment with:
+
+```bash
+docker ps
+curl http://localhost:5000/version
+```
+
+MLflow is available at `http://<VM1_IP>:5000`. Configure training jobs and VM2 with:
+
+```bash
+MLFLOW_TRACKING_URI=http://<VM1_IP>:5000
+```
