@@ -25,6 +25,11 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:  # so `python src/data/split.py` works from any folder
+    sys.path.insert(0, str(ROOT))
+
+from src.data.preprocess import parse_flight_dates
+
 DEFAULT_INPUT_PATH = ROOT / "data/processed/flights_clean.parquet"
 
 DATE_COLUMN = "FL_DATE"
@@ -35,9 +40,7 @@ def month_index(flights, date_column=DATE_COLUMN):
     Calendar month of every flight as one integer (year * 12 + month - 1),
     so months compare and sort correctly across years.
     """
-    dates = pd.to_datetime(pd.Series(flights[date_column]), errors="coerce")
-    if dates.isna().any():
-        raise ValueError(f"{date_column} has missing or invalid dates")
+    dates = parse_flight_dates(flights[date_column])  # ISO or raw BTS, invalid -> error
     return (dates.dt.year * 12 + dates.dt.month - 1).to_numpy()
 
 

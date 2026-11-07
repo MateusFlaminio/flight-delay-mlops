@@ -47,6 +47,38 @@ REQUIRED_RAW_COLUMNS = (
 
 LABEL_SOURCE_COLUMN = "ARR_DELAY_GROUP"
 
+# FL_DATE formats: ISO (API requests) and the raw BTS export ("1/3/2022 12:00:00 AM")
+ISO_DATE_FORMAT = "%Y-%m-%d"
+BTS_DATE_FORMAT = "%m/%d/%Y %I:%M:%S %p"
+
+
+def parse_flight_dates(values, errors="raise"):
+    """
+    FL_DATE values -> datetime64
+    Accepts "2022-01-03", "1/3/2022 12:00:00 AM" (raw BTS) or datetimes
+    errors="raise": ValueError instead of just keeping a NaT, so bad dates never
+    become NaN features. errors="coerce": invalid -> NaT (used to report bad rows).
+    """
+    values = pd.Series(values)
+    if pd.api.types.is_datetime64_any_dtype(values):
+        dates = values
+    else:
+        text = values.astype(str).str.strip()
+        dates = pd.to_datetime(text, format=ISO_DATE_FORMAT, errors="coerce")
+        not_iso = dates.isna()
+        if not_iso.any():
+            dates[not_iso] = pd.to_datetime(
+                text[not_iso], format=BTS_DATE_FORMAT, errors="coerce"
+            )
+
+    invalid = dates.isna()
+    if invalid.any() and errors == "raise":
+        raise ValueError(
+            f"FL_DATE has {invalid.sum():,} invalid date(s), expected YYYY-MM-DD or "
+            f"M/D/YYYY hh:mm:ss AM, e.g. {values[invalid].iloc[0]!r}"
+        )
+    return dates.dt.normalize()
+
 
 def validate_raw_columns(flights):
     # If the dataset is not respecting the expected format throw error

@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.data.preprocess import TARGET_COLUMN
+from src.data.preprocess import TARGET_COLUMN, parse_flight_dates
 
 MINUTES_PER_DAY = 24 * 60
 UNKNOWN_CODE = -1
@@ -70,14 +70,67 @@ FEATURE_NAMES = ROW_FEATURES + TRAFFIC_FEATURES + CATEGORICAL_FEATURES
 # Not a feature: kept in the dataset only so training can split chronologically
 DATE_COLUMN = "FL_DATE"
 
+# Scheduled times (HHMM, local time) checked before building features
+TIME_COLUMNS = ["CRS_DEP_TIME", "CRS_ARR_TIME"]
+PROBLEMS_FILENAME = "date_time_problems.csv"
+
+
+def valid_hhmm(values):
+    """True where the value is a real HHMM time: 0-2400 and minutes 00-59."""
+    hhmm = pd.to_numeric(values, errors="coerce")
+    return (hhmm >= 0) & (hhmm <= 2400) & (hhmm % 100 < 60)
+
 
 def hhmm_to_minutes(values):
     """
-    input: 0-2359 integer or string, e.g. 0, 5, 30, 1234, 2359
-    output: time in minutes
+    input: 0-2359 integer or string, e.g. 0, 5, 30, 1234, 2359 (2400 = midnight)
+    output: time in minutes; malformed times (e.g. 1275, 2500, "abc") -> NaN
     """
-    hhmm = pd.to_numeric(values, errors="coerce")
+    hhmm = pd.to_numeric(values, errors="coerce").where(valid_hhmm(values))
     return (hhmm // 100 % 24) * 60 + hhmm % 100
+
+
+def date_time_problems(flights):
+    """
+    Rows with a malformed FL_DATE or scheduled time, plus a PROBLEM column saying why.
+    Empty table = all dates and times are fine.
+    """
+    flights = pd.DataFrame(flights).reset_index(drop=True)
+    reasons = pd.Series("", index=flights.index)
+
+    dates = parse_flight_dates(flights[DATE_COLUMN], errors="coerce")
+    reasons[dates.isna()] += f"{DATE_COLUMN} not YYYY-MM-DD or M/D/YYYY; "
+
+    for column in TIME_COLUMNS:
+        if column not in flights:
+            continue
+        hhmm = pd.to_numeric(flights[column], errors="coerce")
+        reasons[hhmm.isna()] += f"{column} missing or not a number; "
+        reasons[hhmm.notna() & ((hhmm < 0) | (hhmm > 2400))] += (
+            f"{column} outside 0-2400; "
+        )
+        reasons[hhmm.notna() & (hhmm >= 0) & (hhmm % 100 >= 60)] += (
+            f"{column} minutes >= 60; "
+        )
+
+    bad = reasons != ""
+    columns = [c for c in [DATE_COLUMN, *TIME_COLUMNS] if c in flights]
+    problems = flights.loc[bad, columns].copy()
+    problems["PROBLEM"] = reasons[bad].str.rstrip("; ")
+    return problems
+
+
+def date_format_counts(values):
+    """How many FL_DATE values are ISO, raw BTS, or invalid."""
+    iso = pd.to_datetime(
+        pd.Series(values).astype(str).str.strip(), format="%Y-%m-%d", errors="coerce"
+    ).notna()
+    valid = parse_flight_dates(values, errors="coerce").notna()
+    return {
+        "ISO (YYYY-MM-DD)": int(iso.sum()),
+        "raw BTS (M/D/YYYY 12:00:00 AM)": int((valid & ~iso).sum()),
+        "invalid": int((~valid).sum()),
+    }
 
 
 def state_code(city_names):
@@ -99,7 +152,7 @@ def row_features(flights):
     if isinstance(flights, dict):
         flights = [flights]
     flights = pd.DataFrame(flights).reset_index(drop=True)
-    dates = pd.to_datetime(flights["FL_DATE"], format="%Y-%m-%d", errors="coerce")
+    dates = parse_flight_dates(flights["FL_DATE"])  # ISO or raw BTS, invalid -> error
     dep = hhmm_to_minutes(flights["CRS_DEP_TIME"])
 
     features = pd.DataFrame(index=flights.index)
@@ -137,9 +190,9 @@ def row_features(flights):
 class FlightFeatures(BaseEstimator, TransformerMixin):
     """
     fit:      codes_ (text to integer sorted alphabetically, e.g. "ABE": 0, ... for the ORIGIN column})
-               and traffic_ (share of training flights per airport)
-    transform: all-numeric features. Unseen text -> -1, unseen airport -> traffic 0.
-    IDEA: maybe we could train with -1 in the training samples, just to make the model robust to unseen airports.
+               and traffic_ (share of training flights per airport, might be useful, not sure yet)
+    transform: all-numeric features. Unseen text -> -1, unseen airport -> traffic 0 (nice for inference on new info)
+    IDEA: maybe we could train with -1 in the training samples, just to make the model robust to unseen airports??
     """
 
     def fit(self, X, y=None):
@@ -185,23 +238,41 @@ def main():
     parser.add_argument("output_path", nargs="?", default=DEFAULT_OUTPUT_PATH)
     args = parser.parse_args()
 
-    flights = pd.read_parquet(args.input_path)
-
-    builder = FlightFeatures().fit(flights)
-    table = builder.transform(flights)
-    table[DATE_COLUMN] = pd.to_datetime(
-        flights[DATE_COLUMN], format="%Y-%m-%d"
-    ).to_numpy()
-    table[TARGET_COLUMN] = flights[TARGET_COLUMN].to_numpy(dtype="int8")
-
     output_path = Path(args.output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    table.to_parquet(output_path, index=False)
-    print(f"Saved {output_path}: {len(table):,} rows x {len(FEATURE_NAMES)} features")
 
+    print(f"[1/4] Loading {args.input_path}")
+    flights = pd.read_parquet(args.input_path)
+    print(f"      {len(flights):,} flights")
+
+    print("[2/4] Checking FL_DATE and scheduled times")
+    for name, count in date_format_counts(flights[DATE_COLUMN]).items():
+        print(f"      FL_DATE {name}: {count:,}")
+    problems = date_time_problems(flights)
+    if not problems.empty:
+        problems_path = output_path.parent / PROBLEMS_FILENAME
+        problems.to_csv(problems_path, index_label="row")
+        print(f"      {len(problems):,} flight(s) with malformed date/time, e.g.:")
+        print(problems.head(10).to_string())
+        sys.exit(
+            f"Stopped: fix or remove these rows in preprocess. "
+            f"Full list: {problems_path}"
+        )
+    print("      OK: all dates and times are well formed")
+
+    print("[3/4] Fitting codes + traffic shares and building features")
+    builder = FlightFeatures().fit(flights)
+    table = builder.transform(flights)
+    table[DATE_COLUMN] = parse_flight_dates(flights[DATE_COLUMN]).to_numpy()
+    table[TARGET_COLUMN] = flights[TARGET_COLUMN].to_numpy(dtype="int8")
+    print(f"      {len(table):,} rows x {len(FEATURE_NAMES)} features")
+
+    print("[4/4] Saving")
+    table.to_parquet(output_path, index=False)
+    print(f"      {output_path}")
     builder_path = output_path.parent / BUILDER_FILENAME
     joblib.dump(builder, builder_path)
-    print(f"Saved {builder_path}")
+    print(f"      {builder_path}")
 
 
 if __name__ == "__main__":

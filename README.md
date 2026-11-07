@@ -54,11 +54,14 @@ uv run pre-commit run --all-files
    ```bash
    dvc pull   # -> data/processed/flights_clean.parquet
    ```
-2. **Build features** (all-numeric, no leakage columns):
+2. **Build features** (all-numeric, no leakage columns). `FL_DATE` may be ISO (`2022-01-03`) or raw BTS (`1/3/2022 12:00:00 AM`) ->> invalid dates raise an error.
    ```bash
+   uv run dvc repro            # both stages: raw csv -> flights_clean.parquet -> features
+   # or only this step: 
    uv run python src/features/build_features.py
+
    # -> data/processed/features.parquet        features + FL_DATE + ARR_DELAY_CLASS
-   # -> data/processed/feature_builder.joblib  fitted FlightFeatures (reuse for new flights)
+   # -> data/processed/feature_builder.joblib  fitted FlightFeatures (reuse for new flights on inference)
    ```
 
 `FlightFeatures` (in `src/features/build_features.py`) is a scikit-learn transformer, so it can be the first step of the model pipeline:

@@ -7,7 +7,7 @@ import pytest
 from sklearn.dummy import DummyClassifier
 from sklearn.pipeline import Pipeline
 
-from src.data.preprocess import TARGET_COLUMN
+from src.data.preprocess import REQUIRED_RAW_COLUMNS, TARGET_COLUMN, preprocess_file
 from src.features import build_features
 from src.features.build_features import (
     BUILDER_FILENAME,
@@ -19,6 +19,8 @@ from src.features.build_features import (
     UNKNOWN_CODE,
     FlightFeatures,
     clean_code,
+    date_format_counts,
+    date_time_problems,
     hhmm_to_minutes,
     state_code,
 )
@@ -247,3 +249,110 @@ def test_main_writes_features_and_builder(flights, tmp_path, monkeypatch):
 
     loaded = joblib.load(output_path.parent / BUILDER_FILENAME)
     assert isinstance(loaded, FlightFeatures)
+
+
+# --- raw BTS date format ----------------------------------------------------
+
+
+def to_bts_dates(flights):
+    """Same flights, FL_DATE written like the raw BTS export: '1/3/2022 12:00:00 AM'."""
+    raw = flights.copy()
+    dates = pd.to_datetime(raw["FL_DATE"])
+    raw["FL_DATE"] = [f"{d.month}/{d.day}/{d.year} 12:00:00 AM" for d in dates]
+    return raw
+
+
+def test_bts_date_format_gives_same_features(builder, flights):
+    """Regression: BTS dates used to become NaN in DAY/MONTH and their sin/cos."""
+    table = builder.transform(to_bts_dates(flights))
+    assert not table.isna().any().any()
+    pd.testing.assert_frame_equal(table, builder.transform(flights))
+
+
+def test_invalid_date_raises_instead_of_nan(builder, flights):
+    broken = flights.copy()
+    broken.loc[1, "FL_DATE"] = "not a date"
+    with pytest.raises(ValueError, match="invalid date"):
+        builder.transform(broken)
+
+
+def test_raw_csv_to_features_end_to_end(flights, tmp_path, monkeypatch):
+    """raw BTS csv -> preprocess.py -> build_features.py, no notebook involved."""
+    raw = to_bts_dates(flights)
+    raw["DAY_OF_WEEK"] = 1
+    raw["CRS_ARR_TIME"] = 1200
+    raw["CANCELLED"] = 0.0
+    raw["DIVERTED"] = 0.0
+    raw_path = tmp_path / "raw.csv"
+    raw[list(REQUIRED_RAW_COLUMNS)].to_csv(raw_path, index=False)
+
+    clean_path = tmp_path / "flights_clean.parquet"
+    features_path = tmp_path / "features.parquet"
+    preprocess_file(raw_path, clean_path)
+    monkeypatch.setattr(
+        sys, "argv", ["build_features.py", str(clean_path), str(features_path)]
+    )
+    build_features.main()
+
+    table = pd.read_parquet(features_path)
+    assert len(table) == len(flights)
+    assert not table[FEATURE_NAMES].isna().any().any()
+    assert table[DATE_COLUMN].tolist() == pd.to_datetime(flights["FL_DATE"]).tolist()
+
+
+# --- date / time checks -----------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [1275, 2500, -5, "abc", None])
+def test_hhmm_to_minutes_malformed_is_nan(bad):
+    """1275 used to become 12:75 -> 13:15 silently."""
+    assert np.isnan(hhmm_to_minutes(pd.Series([bad], dtype=object)).iloc[0])
+
+
+def test_date_time_problems_empty_for_clean_flights(flights):
+    assert date_time_problems(flights).empty
+    assert date_time_problems(to_bts_dates(flights)).empty
+
+
+def test_date_time_problems_reports_each_bad_row(flights):
+    broken = flights.copy()
+    broken["CRS_DEP_TIME"] = broken["CRS_DEP_TIME"].astype(object)
+    broken.loc[0, "FL_DATE"] = "2022/01/01"
+    broken.loc[1, "CRS_DEP_TIME"] = 1275
+    broken.loc[2, "CRS_DEP_TIME"] = "abc"
+    problems = date_time_problems(broken)
+    assert problems.index.tolist() == [0, 1, 2]
+    assert "FL_DATE not YYYY-MM-DD" in problems.loc[0, "PROBLEM"]
+    assert problems.loc[1, "PROBLEM"] == "CRS_DEP_TIME minutes >= 60"
+    assert problems.loc[2, "PROBLEM"] == "CRS_DEP_TIME missing or not a number"
+
+
+def test_date_time_problems_checks_arrival_time_when_present(flights):
+    broken = flights.assign(CRS_ARR_TIME=[1200, 2500, 1300])
+    problems = date_time_problems(broken)
+    assert problems.index.tolist() == [1]
+    assert problems.loc[1, "PROBLEM"] == "CRS_ARR_TIME outside 0-2400"
+
+
+def test_date_format_counts(flights):
+    mixed = pd.concat([flights, to_bts_dates(flights)])["FL_DATE"].tolist()
+    counts = date_format_counts(mixed + ["not a date"])
+    assert list(counts.values()) == [3, 3, 1]
+
+
+def test_main_stops_and_lists_malformed_rows(flights, tmp_path, monkeypatch):
+    broken = flights.copy()
+    broken.loc[1, "CRS_DEP_TIME"] = 1275
+    input_path = tmp_path / "flights_clean.parquet"
+    output_path = tmp_path / "features.parquet"
+    broken.to_parquet(input_path, index=False)
+    monkeypatch.setattr(
+        sys, "argv", ["build_features.py", str(input_path), str(output_path)]
+    )
+
+    with pytest.raises(SystemExit, match="Stopped"):
+        build_features.main()
+
+    assert not output_path.exists()
+    problems = pd.read_csv(tmp_path / "date_time_problems.csv")
+    assert problems["row"].tolist() == [1]

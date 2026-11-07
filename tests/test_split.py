@@ -56,7 +56,7 @@ def test_month_index_accepts_datetime_column():
 
 
 def test_month_index_rejects_invalid_dates():
-    with pytest.raises(ValueError, match="invalid dates"):
+    with pytest.raises(ValueError, match="invalid date"):
         month_index(pd.DataFrame({"FL_DATE": ["2022-01-01", "not a date"]}))
 
 
