@@ -65,7 +65,15 @@ uv run pre-commit run --all-files
 ```python
 Pipeline([("features", FlightFeatures()), ("model", SomeClassifier())])
 ```
-Split train/validation by `FL_DATE` (chronological), never shuffled.
+**Chronological splits** (`src/data/split.py`): split the *clean flights* by calendar month, never shuffled, and keep `FlightFeatures` inside the pipeline so it is fit on the training part only:
+```python
+from src.data.split import MonthlySplit, holdout_split
+
+train, test = holdout_split(flights, test_months=1)  # last month = final test
+cv = MonthlySplit(n_splits=3)  # train Jan-Feb|val Mar, Jan-Mar|Apr, Jan-Apr|May
+cross_val_score(pipeline, train, train["ARR_DELAY_CLASS"], cv=cv, scoring="f1_macro")
+```
+`uv run python src/data/split.py` prints the months and row counts of each split.
 
 Notebooks: `01_eda_and_features.ipynb` (raw EDA), `02_features_visualization.ipynb` (features vs delay class).
 

@@ -96,6 +96,8 @@ def row_features(flights):
     Row-by-row features + the cleaned text keys. No label needed, nothing learned.
     Leak columns (DEP_DELAY_GROUP, ARR_DELAY_GROUP) are not used.
     """
+    if isinstance(flights, dict):
+        flights = [flights]
     flights = pd.DataFrame(flights).reset_index(drop=True)
     dates = pd.to_datetime(flights["FL_DATE"], format="%Y-%m-%d", errors="coerce")
     dep = hhmm_to_minutes(flights["CRS_DEP_TIME"])
@@ -125,6 +127,8 @@ def row_features(flights):
     features["OP_UNIQUE_CARRIER"] = clean_code(flights["OP_UNIQUE_CARRIER"])
     features["ORIGIN"] = clean_code(flights["ORIGIN"])
     features["DEST"] = clean_code(flights["DEST"])
+
+    # probably we don't need to learn the state codes, but let's keep them for now
     features["ORIGIN_STATE"] = state_code(flights["ORIGIN_CITY_NAME"])
     features["DEST_STATE"] = state_code(flights["DEST_CITY_NAME"])
     return features
