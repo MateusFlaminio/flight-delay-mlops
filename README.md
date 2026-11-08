@@ -49,6 +49,37 @@ uv run pre-commit run --all-files
   uv run ipython kernel install --user --name=flight-delay-mlops
   ```
 
+### Data & Features
+1. **Get the clean dataset** (tracked by DVC, made by the `preprocess` stage):
+   ```bash
+   dvc pull   # -> data/processed/flights_clean.parquet
+   ```
+2. **Build features** (all-numeric, no leakage columns). `FL_DATE` may be ISO (`2022-01-03`) or raw BTS (`1/3/2022 12:00:00 AM`) ->> invalid dates raise an error.
+   ```bash
+   uv run dvc repro            # both stages: raw csv -> flights_clean.parquet -> features
+   # or only this step: 
+   uv run python src/features/build_features.py
+
+   # -> data/processed/features.parquet        features + FL_DATE + ARR_DELAY_CLASS
+   # -> data/processed/feature_builder.joblib  fitted FlightFeatures (reuse for new flights on inference)
+   ```
+
+`FlightFeatures` (in `src/features/build_features.py`) is a scikit-learn transformer, so it can be the first step of the model pipeline:
+```python
+Pipeline([("features", FlightFeatures()), ("model", SomeClassifier())])
+```
+**Chronological splits** (`src/data/split.py`): split the *clean flights* by calendar month, never shuffled, and keep `FlightFeatures` inside the pipeline so it is fit on the training part only:
+```python
+from src.data.split import MonthlySplit, holdout_split
+
+train, test = holdout_split(flights, test_months=1)  # last month = final test
+cv = MonthlySplit(n_splits=3)  # train Jan-Feb|val Mar, Jan-Mar|Apr, Jan-Apr|May
+cross_val_score(pipeline, train, train["ARR_DELAY_CLASS"], cv=cv, scoring="f1_macro")
+```
+`uv run python src/data/split.py` prints the months and row counts of each split.
+
+Notebooks: `01_eda_and_features.ipynb` (raw EDA), `02_features_visualization.ipynb` (features vs delay class).
+
 ### DVC Quick Guide
 
 To set up DVC locally, run the following commands. This generates a `.dvc/config.local` file containing your local credentials, which should not be committed to Git:

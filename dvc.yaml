@@ -6,3 +6,13 @@ stages:
       - data/raw/bts_22_23.csv
     outs:
       - data/processed/flights_clean.parquet
+
+  build_features:
+    cmd: python src/features/build_features.py data/processed/flights_clean.parquet data/processed/features.parquet
+    deps:
+      - src/features/build_features.py
+      - src/data/preprocess.py
+      - data/processed/flights_clean.parquet
+    outs:
+      - data/processed/features.parquet
+      - data/processed/feature_builder.joblib

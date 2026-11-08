@@ -7,6 +7,7 @@ from src.data.preprocess import (
     REQUIRED_RAW_COLUMNS,
     TARGET_COLUMN,
     filter_valid_flights,
+    parse_flight_dates,
     validate_raw_columns,
 )
 
@@ -52,3 +53,28 @@ def test_filter_valid_flights():
     assert TARGET_COLUMN in cleaned_df.columns
     # Check that ARR_DELAY_GROUP 0 mapped to ON_TIME (1)
     assert cleaned_df.iloc[0][TARGET_COLUMN] == 1
+
+
+def test_parse_flight_dates_iso_and_raw_bts_format():
+    """The raw BTS export writes FL_DATE as '1/3/2022 12:00:00 AM', the API as ISO."""
+    dates = parse_flight_dates(
+        pd.Series(["2022-01-03", "1/3/2022 12:00:00 AM", "12/31/2022 12:00:00 AM"])
+    )
+    assert dates.tolist() == [
+        pd.Timestamp("2022-01-03"),
+        pd.Timestamp("2022-01-03"),
+        pd.Timestamp("2022-12-31"),
+    ]
+
+
+def test_parse_flight_dates_accepts_datetimes_and_keeps_index():
+    values = pd.Series(pd.to_datetime(["2022-05-01 10:30"]), index=[7])
+    dates = parse_flight_dates(values)
+    assert dates.index.tolist() == [7]
+    assert dates.iloc[0] == pd.Timestamp("2022-05-01")  # time dropped
+
+
+@pytest.mark.parametrize("bad", ["not a date", "2022-13-01", "31/12/2022", None])
+def test_parse_flight_dates_rejects_invalid(bad):
+    with pytest.raises(ValueError, match="invalid date"):
+        parse_flight_dates(pd.Series(["2022-01-01", bad]))
