@@ -31,8 +31,8 @@ stages:
       size: 5361
     - path: src/features/build_features.py
       hash: md5
-      md5: c91190e400c29bd5c87bafa1ef7404c5
-      size: 9953
+      md5: d54483ae05d8741aa3966d344c12ed8e
+      size: 10243
     outs:
     - path: data/processed/feature_builder.joblib
       hash: md5

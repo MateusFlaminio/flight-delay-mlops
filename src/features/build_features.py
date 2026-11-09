@@ -8,7 +8,7 @@ run: uv run python src/features/build_features.py
     -> data/processed/feature_builder.joblib (fitted FlightFeatures, reuse for new flights)
 
 IDEA1:
-- maybe days to the nearest holiday could be a nice feature... check with the :,)
+- maybe days to the nearest holiday could be a nice feature... check team :,)
 
 IDEA2:
 - potential improvement on time representation:
@@ -24,7 +24,6 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 
-# Repo root, so the script runs from any folder (python features/build_features.py, python -m ...)
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -164,6 +163,7 @@ def row_features(flights):
     features["DEP_COS"] = np.cos(2 * np.pi * dep / MINUTES_PER_DAY)
 
     # Careful with timezones!!!!
+    # TODO: To discuss with the team
     features["DISTANCE"] = pd.to_numeric(flights["DISTANCE"], errors="coerce")
 
     # Calendar: circular representation of month and day-of-month
@@ -189,7 +189,7 @@ def row_features(flights):
 
 class FlightFeatures(BaseEstimator, TransformerMixin):
     """
-    fit:      codes_ (text to integer sorted alphabetically, e.g. "ABE": 0, ... for the ORIGIN column})
+    fit:      codes_ (text to integer sorted alphabetically for each categorical column)
                and traffic_ (share of training flights per airport, might be useful, not sure yet)
     transform: all-numeric features. Unseen text -> -1, unseen airport -> traffic 0 (nice for inference on new info)
     IDEA: maybe we could train with -1 in the training samples, just to make the model robust to unseen airports??
@@ -197,12 +197,15 @@ class FlightFeatures(BaseEstimator, TransformerMixin):
 
     def fit(self, X, y=None):
         rows = row_features(X)
+        # prepare a code for each categorical value, sorted alphabetically (so the codes are stable across runs)
+        # not good for now... but eventually we'll have to try other ways of encoding these categories
         self.codes_ = {
             column: {
                 value: code for code, value in enumerate(sorted(rows[column].unique()))
             }
             for column in CATEGORICAL_FEATURES
         }
+        # compute the share of training flights per airport, might be useful for the model on its confidence, not sure yet
         self.traffic_ = {
             side: rows[side].value_counts(normalize=True).to_dict()
             for side in ("ORIGIN", "DEST")
@@ -233,7 +236,9 @@ def main():
     # Import through the package -> the saved builder is able to load anywhere
     from src.features.build_features import FlightFeatures
 
-    parser = argparse.ArgumentParser(description="Build the model-ready feature table.")
+    parser = argparse.ArgumentParser(
+        description="Build numeric features for the flight delay classifier"
+    )
     parser.add_argument("input_path", nargs="?", default=DEFAULT_INPUT_PATH)
     parser.add_argument("output_path", nargs="?", default=DEFAULT_OUTPUT_PATH)
     args = parser.parse_args()
