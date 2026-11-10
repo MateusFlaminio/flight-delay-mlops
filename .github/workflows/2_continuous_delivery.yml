@@ -60,9 +60,9 @@ jobs:
       
       - name: Pull dataset with DVC
         run: |
-          uv run dvc pull --run-cache --quiet
+          uv run dvc pull --run-cache
           uv run dvc repro
-          uv run dvc status --quiet
+          uv run dvc status
 
       - name: Train and Promote Baseline Model
         env:
