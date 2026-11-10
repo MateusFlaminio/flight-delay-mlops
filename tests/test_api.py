@@ -58,3 +58,68 @@ def test_string_crs_departure_time_raises_validation_error() -> None:
 
     with pytest.raises(ValidationError):
         BatchInferenceRequest.model_validate({"instances": [flight_record]})
+
+
+class FakeModel:
+    """Stands in for the MLflow pyfunc model; returns one class per row."""
+
+    def __init__(self, outputs: list[object]) -> None:
+        self.outputs = outputs
+
+    def predict(self, frame):
+        return self.outputs[: len(frame)]
+
+
+def post_classify(model: object, payload: dict[str, object]):
+    app.state.model = model
+    try:
+        return client.post("/classify", json=payload)
+    finally:
+        app.state.model = None
+
+
+def test_classify_returns_labels_in_input_order() -> None:
+    payload = {"instances": [valid_flight_record() for _ in range(3)]}
+
+    response = post_classify(FakeModel([3, 1, 2]), payload)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "classifications": ["severe_delay", "on_time", "moderate_delay"]
+    }
+
+
+def test_classify_accepts_string_labels_from_model() -> None:
+    payload = {"instances": [valid_flight_record()]}
+
+    response = post_classify(FakeModel(["moderate_delay"]), payload)
+
+    assert response.json() == {"classifications": ["moderate_delay"]}
+
+
+def test_classify_empty_batch_returns_empty_list() -> None:
+    response = post_classify(FakeModel([]), {"instances": []})
+
+    assert response.status_code == 200
+    assert response.json() == {"classifications": []}
+
+
+def test_classify_malformed_payload_returns_422() -> None:
+    record = valid_flight_record()
+    del record["ORIGIN"]
+
+    response = post_classify(FakeModel([1]), {"instances": [record]})
+
+    assert response.status_code == 422
+
+
+def test_classify_without_model_returns_503() -> None:
+    response = post_classify(None, {"instances": [valid_flight_record()]})
+
+    assert response.status_code == 503
+
+
+def test_classify_unexpected_model_output_returns_500() -> None:
+    response = post_classify(FakeModel([42]), {"instances": [valid_flight_record()]})
+
+    assert response.status_code == 500
