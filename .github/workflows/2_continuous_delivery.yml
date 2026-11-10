@@ -74,7 +74,9 @@ jobs:
           MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
         run: |
           echo "Training model and tagging it @staging..."
-          uv run python -m src.models.train --stage
+          # Using --sample-frac 0.1 for faster CI execution during the checkpoint. 
+          # Remove it later to train on 100% of the data.
+          uv run python -m src.models.train --sample-frac 0.1 --stage
 
       - name: Pull serving image
         run: docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
