@@ -57,6 +57,12 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Pull dataset with DVC
+        run: |
+          uv run dvc pull --run-cache --quiet
+          uv run dvc repro
+          uv run dvc status --quiet
 
       - name: Train and Promote Baseline Model
         env:
