@@ -15,7 +15,8 @@ logger = logging.getLogger("serving")
 CLASS_LABELS = {1: "on_time", 2: "moderate_delay", 3: "severe_delay"}
 VALID_LABELS = set(CLASS_LABELS.values())
 
-DEFAULT_MODEL_NAME = "flight-delay-classifier"
+# FIXME: Also defined in models/registry.py; should be a single source of truth.
+DEFAULT_MODEL_NAME = "flight_delay_model"
 DEFAULT_MODEL_ALIAS = "production"
 
 

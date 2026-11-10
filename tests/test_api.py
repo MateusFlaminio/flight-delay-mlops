@@ -113,6 +113,21 @@ def test_classify_malformed_payload_returns_422() -> None:
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("FL_DATE", "bad-date"), ("CRS_DEP_TIME", 1275)],
+)
+def test_classify_invalid_flight_fields_return_422(
+    field: str, value: object
+) -> None:
+    record = valid_flight_record()
+    record[field] = value
+
+    response = post_classify(FakeModel([1]), {"instances": [record]})
+
+    assert response.status_code == 422
+
+
 def test_classify_without_model_returns_503() -> None:
     response = post_classify(None, {"instances": [valid_flight_record()]})
 
