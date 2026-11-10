@@ -1,11 +1,13 @@
 import logging
 import os
+from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Any
 
 import mlflow
 import pandas as pd
 from fastapi import FastAPI, HTTPException
+from prometheus_fastapi_instrumentator import Instrumentator
 
 from serving.schemas import BatchInferenceRequest, BatchInferenceResponse
 
@@ -18,6 +20,14 @@ VALID_LABELS = set(CLASS_LABELS.values())
 # FIXME: Also defined in models/registry.py; should be a single source of truth.
 DEFAULT_MODEL_NAME = "flight_delay_model"
 DEFAULT_MODEL_ALIAS = "production"
+
+
+# This counts predictions. The label allows Grafana to group by 'on_time', etc.
+PREDICTION_COUNTER = Counter(
+    "flight_delay_predictions_total",
+    "Total number of predictions made by the model",
+    ["predicted_class"],
+)
 
 
 def model_uri() -> str:
@@ -57,6 +67,11 @@ app = FastAPI(
 )
 
 
+# PROMETHEUS INSTRUMENTATION
+# This automatically exposes the /metrics endpoint and tracks HTTP requests
+Instrumentator().instrument(app).expose(app)
+
+
 def to_label(prediction: Any) -> str:
     """Map a raw model output (int class 1-3 or already a label string) to a label."""
     if isinstance(prediction, str) and prediction in VALID_LABELS:
@@ -87,6 +102,11 @@ def classify(request: BatchInferenceRequest) -> BatchInferenceResponse:
     try:
         predictions = model.predict(frame)
         labels = [to_label(p) for p in predictions]
+
+        # PROMETHEUS METRIC UPDATE
+        # Increment the counter for each predicted class in the batch
+        for label in labels:
+            PREDICTION_COUNTER.labels(predicted_class=label).inc()
     except Exception as exc:
         logger.exception("Inference failed")
         raise HTTPException(status_code=500, detail="Inference failed") from exc
