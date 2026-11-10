@@ -1,12 +1,12 @@
 import logging
 import os
-from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Any
 
 import mlflow
 import pandas as pd
 from fastapi import FastAPI, HTTPException
+from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from serving.schemas import BatchInferenceRequest, BatchInferenceResponse
