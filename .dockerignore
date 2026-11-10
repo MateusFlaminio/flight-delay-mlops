@@ -1,0 +1,30 @@
+# Git & GitHub
+.git
+.github
+
+# Virtual Environments
+.venv
+env/
+venv/
+
+# Data & Notebooks (heavy datasets should never enter the container)
+data/
+notebooks/
+docs/
+
+# Testing & Coverage
+tests/
+.pytest_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+
+# Caches & Bytecode
+__pycache__/
+*.py[cod]
+
+# Experiment Tracking Artifacts
+mlruns/
+mlflow.db
+mlartifacts/
+*.log

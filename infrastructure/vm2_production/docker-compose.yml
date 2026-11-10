@@ -1,0 +1,22 @@
+services:
+  serving-api:
+    image: ${IMAGE_REPOSITORY}:production
+    build:
+      context: ../..
+      dockerfile: serving/Dockerfile
+    container_name: flight-delay-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - API_HOST=0.0.0.0
+      - API_PORT=8000
+      - MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI}
+      - MLFLOW_MODEL_NAME=${MLFLOW_MODEL_NAME}
+      - MODEL_ALIAS=production
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s

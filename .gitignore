@@ -61,13 +61,10 @@ cover/
 .DS_Store
 
 # Data & Models (tracked via DVC / MLflow, not git)
-data/raw/*
-!data/raw/.gitkeep
-data/processed/*
-!data/processed/.gitkeep
 models/*
 !models/.gitkeep
 mlruns/
+mlflow.db
 mlartifacts/
 
 # Monitoring & Logs
