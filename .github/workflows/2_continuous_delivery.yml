@@ -59,16 +59,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       
       - name: Pull dataset with DVC
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.DVC_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_SECRET_ACCESS_KEY }}
         run: |
           uv run dvc pull --run-cache
           uv run dvc repro
           uv run dvc status
-
-      - name: Pull training data (DVC)
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.DVC_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_SECRET_ACCESS_KEY }}
-        run: uv run dvc pull data/processed/flights_clean.parquet
 
       - name: Train Model and Mark as Staging
         env:
