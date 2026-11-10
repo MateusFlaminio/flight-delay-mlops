@@ -14,6 +14,7 @@
 
 ## Mateus: MLOps Infra, Serving & CI/CD Lead (Request Logging)
 
+* **Dockerized Training Pipeline:** Create `training/Dockerfile`. Update `.github/workflows/2_continuous_delivery.yml` to build this image, pull it on VM1, and execute `src.models.train` inside the container instead of running it natively via `uv run` on the runner OS.
 * **API Instrumentation:** Update the FastAPI service in `app.py` to securely log every single incoming request batch (input features, timestamps, and the model's predicted classes).
 * **Persistent Storage:** Ensure these logs are saved to a persistent volume on VM2 so José and Ulisses can retrieve them when the delayed labels arrive.
 
