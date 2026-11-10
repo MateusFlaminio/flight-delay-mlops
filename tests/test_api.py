@@ -117,9 +117,7 @@ def test_classify_malformed_payload_returns_422() -> None:
     ("field", "value"),
     [("FL_DATE", "bad-date"), ("CRS_DEP_TIME", 1275)],
 )
-def test_classify_invalid_flight_fields_return_422(
-    field: str, value: object
-) -> None:
+def test_classify_invalid_flight_fields_return_422(field: str, value: object) -> None:
     record = valid_flight_record()
     record[field] = value
 
