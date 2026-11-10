@@ -1,6 +1,8 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from src.data.preprocess import parse_flight_dates
 
 
 class FlightRecord(BaseModel):
@@ -21,6 +23,19 @@ class FlightRecord(BaseModel):
     )
     CRS_ARR_TIME: int = Field(..., ge=0, le=2400, description="Scheduled arrival time")
     DISTANCE: float = Field(..., ge=0, description="Distance in miles")
+
+    @field_validator("FL_DATE")
+    @classmethod
+    def validate_fl_date(cls, v: str) -> str:
+        parse_flight_dates([v], errors="raise")
+        return v
+
+    @field_validator("CRS_DEP_TIME", "CRS_ARR_TIME")
+    @classmethod
+    def validate_hhmm(cls, v: int) -> int:
+        if v % 100 >= 60:
+            raise ValueError(f"Invalid HHMM time {v}: minutes must be < 60")
+        return v
 
 
 class BatchInferenceRequest(BaseModel):
