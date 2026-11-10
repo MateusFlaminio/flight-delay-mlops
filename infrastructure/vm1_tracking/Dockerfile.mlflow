@@ -1,0 +1,5 @@
+# Same MLflow version as the Python client in uv.lock (mlflow==3.17.1)
+FROM ghcr.io/mlflow/mlflow:v3.17.1
+
+# PostgreSQL driver (psycopg 3) for the backend store
+RUN pip install --no-cache-dir "psycopg[binary]"

@@ -10,10 +10,35 @@ stages:
       size: 329727612
     - path: src/data/preprocess.py
       hash: md5
-      md5: 4a78e96f488e3f1f3d44c398456cdd5a
-      size: 4144
+      md5: ddf15652e2a239b3b414d89ee987c6ce
+      size: 5361
     outs:
     - path: data/processed/flights_clean.parquet
       hash: md5
       md5: b15ad084a62956fe363d7d63da4679f6
       size: 24940754
+  build_features:
+    cmd: python src/features/build_features.py 
+      data/processed/flights_clean.parquet data/processed/features.parquet
+    deps:
+    - path: data/processed/flights_clean.parquet
+      hash: md5
+      md5: b15ad084a62956fe363d7d63da4679f6
+      size: 24940754
+    - path: src/data/preprocess.py
+      hash: md5
+      md5: ddf15652e2a239b3b414d89ee987c6ce
+      size: 5361
+    - path: src/features/build_features.py
+      hash: md5
+      md5: d54483ae05d8741aa3966d344c12ed8e
+      size: 10243
+    outs:
+    - path: data/processed/feature_builder.joblib
+      hash: md5
+      md5: 8b7954d4d9c85b7698acd46a618a5a85
+      size: 18319
+    - path: data/processed/features.parquet
+      hash: md5
+      md5: 5dd91916a4ef241f0332f9e25055cc9e
+      size: 30027261

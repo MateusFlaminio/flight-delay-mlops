@@ -64,6 +64,7 @@ cover/
 models/*
 !models/.gitkeep
 mlruns/
+mlflow.db
 mlartifacts/
 
 # Monitoring & Logs

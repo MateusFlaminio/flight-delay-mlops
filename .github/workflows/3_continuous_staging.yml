@@ -14,6 +14,14 @@ env:
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
 
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: vm1-staging
+  cancel-in-progress: false
+
 jobs:
   stage-tests:
     name: Stage Tests
@@ -31,16 +39,14 @@ jobs:
           repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: 3.14
-
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
           version: "latest"
+
+      - name: Set up Python
+        run: uv python install 3.14
 
       - name: Install dependencies
         run: uv sync --frozen
@@ -53,14 +59,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull serving image
-        run: docker pull "${IMAGE_REPOSITORY}:staging"
+        run: docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
 
       - name: Run serving container
         env:
           MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
-          #MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
-          #MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
-          MODEL_ALIAS: ${{ github.event.workflow_run.head_sha || github.sha }}
+          MODEL_ALIAS: staging
           MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
         run: |
           docker run -d \
@@ -69,21 +73,36 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-            "${IMAGE_REPOSITORY}:staging"
-          sleep 10
+            "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
 
       - name: Verify staging service health
-        run: curl -f http://localhost:8080/health
-
-      # - name: Promote model to production
-      #   run: |
-      #     echo "Promoting model to production..."
-      #     # Add your model promotion logic here
-
-      - name: Push serving image to production
         run: |
-          docker tag "${IMAGE_REPOSITORY}:staging" "${IMAGE_REPOSITORY}:production"
-          docker push "${IMAGE_REPOSITORY}:production"
+          echo "Verifying serving health..."
+          curl -f --retry 10 --retry-all-errors --retry-delay 3 http://localhost:8080/health
+          echo "Verifying /classify inference..."
+          curl -f -X POST http://localhost:8080/classify \
+            -H "Content-Type: application/json" \
+            -d '{"instances": [{
+              "DAY_OF_WEEK": 1,
+              "FL_DATE": "2024-01-15",
+              "OP_UNIQUE_CARRIER": "AA",
+              "ORIGIN": "JFK",
+              "ORIGIN_CITY_NAME": "New York, NY",
+              "DEST": "LAX",
+              "DEST_CITY_NAME": "Los Angeles, CA",
+              "CRS_DEP_TIME": 800,
+              "CRS_ARR_TIME": 1100,
+              "DISTANCE": 2475.0
+            }]}
+          '
+      # Runs only after the checks above passed, and only for main: pushes to dev
+      # are tested but never change which model is in production.
+      - name: Promote staging model to production
+        if: ${{ (github.event.workflow_run.head_branch || github.ref_name) == 'main' }}
+        env:
+          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+        run: uv run python -m src.models.registry --from-alias staging
 
       - name: Remove serving container
         if: always()
