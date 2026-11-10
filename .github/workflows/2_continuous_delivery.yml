@@ -64,16 +64,20 @@ jobs:
           uv run dvc repro
           uv run dvc status
 
-      - name: Train and Promote Baseline Model
+      - name: Pull training data (DVC)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.DVC_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_SECRET_ACCESS_KEY }}
+        run: uv run dvc pull data/processed/flights_clean.parquet
+
+      - name: Train Model and Mark as Staging
         env:
           MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
           MLFLOW_EXPERIMENT_NAME: ${{ env.MLFLOW_EXPERIMENT_NAME }}
           MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
         run: |
-          echo "Training model and promoting to @production..."
-          # Using --sample-frac 0.1 for faster CI execution during the checkpoint. 
-          # Remove it later to train on 100% of the data.
-          uv run python -m src.models.train --sample-frac 0.1 --promote
+          echo "Training model and tagging it @staging..."
+          uv run python -m src.models.train --stage
 
       - name: Pull serving image
         run: docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
@@ -81,7 +85,7 @@ jobs:
       - name: Run serving container
         env:
           MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
-          MODEL_ALIAS: production
+          MODEL_ALIAS: staging
           MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
         run: |
           docker run -d \

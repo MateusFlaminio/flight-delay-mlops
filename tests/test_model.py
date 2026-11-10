@@ -10,7 +10,11 @@ import pytest
 
 from serving.schemas import FlightRecord
 from src.data.preprocess import TARGET_COLUMN
-from src.models.registry import current_production_version, production_model_uri
+from src.models.registry import (
+    current_production_version,
+    production_model_uri,
+    set_staging,
+)
 from src.models.train import CLASS_NAMES, INPUT_COLUMNS, train
 
 
@@ -66,3 +70,27 @@ def test_train_register_promote_and_load(data_path, local_mlflow):
     model = mlflow.pyfunc.load_model(production_model_uri("test_model"))
     rows = pd.read_parquet(data_path)[INPUT_COLUMNS].head(3)
     assert set(model.predict(rows)) <= set(CLASS_NAMES.values())
+
+
+def test_stage_does_not_touch_production(data_path, local_mlflow):
+    version = train(
+        data_path=data_path, model_name="test_model", stage=True, params={"max_iter": 5}
+    )
+    client = mlflow.MlflowClient()
+
+    staging = client.get_model_version_by_alias("test_model", "staging")
+    assert staging.version == int(version)
+    assert current_production_version("test_model") is None
+
+
+def test_set_staging_moves_alias(data_path, local_mlflow):
+    first = train(
+        data_path=data_path, model_name="m", stage=True, params={"max_iter": 5}
+    )
+    second = train(data_path=data_path, model_name="m", params={"max_iter": 5})
+
+    set_staging("m", second)
+
+    client = mlflow.MlflowClient()
+    assert client.get_model_version_by_alias("m", "staging").version == int(second)
+    assert first != second

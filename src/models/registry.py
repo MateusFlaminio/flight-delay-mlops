@@ -7,8 +7,13 @@ that alias to another version, so rolling back is the same command.
 
 Promote (or roll back to) a version by hand:
     uv run python -m src.models.registry 3
+    uv run python -m src.models.registry --from-alias staging   # what CD does on main
+
+The "staging" alias marks the candidate that CI/CD tested; only after it passes
+(and only on main) is it moved to "production".
 """
 
+import argparse
 import os
 import sys
 from datetime import UTC, datetime
@@ -20,6 +25,7 @@ from mlflow.exceptions import MlflowException
 
 DEFAULT_MODEL_NAME = "flight_delay_model"
 PRODUCTION_ALIAS = "production"
+STAGING_ALIAS = "staging"
 
 
 def model_env_name() -> str:
@@ -41,6 +47,15 @@ def current_production_version(
         return client.get_model_version_by_alias(model_name, PRODUCTION_ALIAS)
     except MlflowException:
         return None
+
+
+def set_staging(
+    model_name: str, version: str, client: MlflowClient | None = None
+) -> ModelVersion:
+    """Mark `version` as the candidate under test. Production is not touched."""
+    client = client or MlflowClient()
+    client.set_registered_model_alias(model_name, STAGING_ALIAS, str(version))
+    return client.get_model_version(model_name, str(version))
 
 
 def promote_to_production(
@@ -66,7 +81,25 @@ def promote_to_production(
 
 if __name__ == "__main__":
     load_dotenv()
-    if len(sys.argv) != 2:
-        sys.exit("usage: python -m src.models.registry <version>")
-    promoted = promote_to_production(model_env_name(), sys.argv[1])
-    print(f"{model_env_name()} v{promoted.version} -> @{PRODUCTION_ALIAS}")
+    parser = argparse.ArgumentParser(description="Move the production alias.")
+    parser.add_argument("version", nargs="?", help="model version to promote")
+    parser.add_argument(
+        "--from-alias",
+        help="promote whichever version has this alias (e.g. staging)",
+    )
+    args = parser.parse_args()
+
+    name = model_env_name()
+    if bool(args.version) == bool(args.from_alias):
+        parser.error("give either a version or --from-alias")
+    if args.from_alias:
+        try:
+            version = (
+                MlflowClient().get_model_version_by_alias(name, args.from_alias).version
+            )
+        except MlflowException:
+            sys.exit(f"{name} has no version with alias '{args.from_alias}'")
+    else:
+        version = args.version
+    promoted = promote_to_production(name, version)
+    print(f"{name} v{promoted.version} -> @{PRODUCTION_ALIAS}")

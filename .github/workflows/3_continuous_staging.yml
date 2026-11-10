@@ -39,6 +39,18 @@ jobs:
           repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          version: "latest"
+
+      - name: Set up Python
+        run: uv python install 3.14
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
       - name: Log in to Container Registry
         uses: docker/login-action@v3
         with:
@@ -52,7 +64,7 @@ jobs:
       - name: Run serving container
         env:
           MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
-          MODEL_ALIAS: production
+          MODEL_ALIAS: staging
           MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
         run: |
           docker run -d \
@@ -83,10 +95,14 @@ jobs:
               "DISTANCE": 2475.0
             }]}
           '
-      # - name: Promote model to production
-      #   run: |
-      #     echo "Promoting model to production..."
-      #     # Add your model promotion logic here
+      # Runs only after the checks above passed, and only for main: pushes to dev
+      # are tested but never change which model is in production.
+      - name: Promote staging model to production
+        if: ${{ (github.event.workflow_run.head_branch || github.ref_name) == 'main' }}
+        env:
+          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+        run: uv run python -m src.models.registry --from-alias staging
 
       - name: Remove serving container
         if: always()

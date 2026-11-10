@@ -2,6 +2,7 @@
 
 How to run it:
     uv run python -m src.models.train                      # train, log and register
+    uv run python -m src.models.train --stage              # same, then mark it @staging (CI/CD)
     uv run python -m src.models.train --promote            # same, then make it the production model
     uv run python -m src.models.train --sample-frac 0.05   # quick try on 5% of the flights
 
@@ -30,7 +31,7 @@ from sklearn.pipeline import Pipeline
 from src.data.preprocess import MODERATE, ON_TIME, SEVERE, TARGET_COLUMN
 from src.data.split import holdout_split
 from src.features.build_features import FlightFeatures
-from src.models.registry import model_env_name, promote_to_production
+from src.models.registry import model_env_name, promote_to_production, set_staging
 
 DATA_PATH = ROOT / "data/processed/flights_clean.parquet"
 DEFAULT_EXPERIMENT_NAME = "flight-delay-baseline"
@@ -89,6 +90,7 @@ def train(
     model_name=None,
     sample_frac=None,
     promote=False,
+    stage=False,
     params=PARAMS,
 ):
     """Train, test on the most recent month, log it all, and return the new model version."""
@@ -144,6 +146,11 @@ def train(
             f"test_f1_macro={metrics['test_f1_macro']:.4f} -> {model_name} v{version}"
         )
 
+    # Only with --stage: the CI/CD pipeline tests this version before promoting it
+    if stage:
+        set_staging(model_name, version)
+        print(f"{model_name} v{version} is now @staging")
+
     # Only with --promote: the API will start using this version
     if promote:
         promote_to_production(model_name, version)
@@ -160,9 +167,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--promote", action="store_true", help="make the new version the production one"
     )
+    parser.add_argument(
+        "--stage", action="store_true", help="mark the new version as @staging"
+    )
     args = parser.parse_args()
     train(
         experiment_name=os.getenv("MLFLOW_EXPERIMENT_NAME") or DEFAULT_EXPERIMENT_NAME,
         sample_frac=args.sample_frac,
         promote=args.promote,
+        stage=args.stage,
     )
