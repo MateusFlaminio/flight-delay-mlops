@@ -11,14 +11,19 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.spatial.distance import jensenshannon
 from scipy.stats import ks_2samp
 
 DEFAULT_REFERENCE_PATH = Path("data/processed/flights_clean.parquet")
 DEFAULT_CATEGORICAL_FEATURES = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST"]
 DEFAULT_NUMERICAL_FEATURES = ["DISTANCE", "CRS_DEP_TIME", "CRS_ARR_TIME"]
 DEFAULT_PSI_THRESHOLD = 0.2
+DEFAULT_PSI_TOP_K = 25
+DEFAULT_JS_THRESHOLD = 0.1
 DEFAULT_KS_P_VALUE_THRESHOLD = 0.05
+DEFAULT_KS_STAT_THRESHOLD = 0.1
 EPSILON = 1e-6
+OTHER_CATEGORY = "OTHER"
 
 
 def _validate_samples(
@@ -32,17 +37,30 @@ def _validate_samples(
 
 
 def population_stability_index(
-    reference: pd.Series, current: pd.Series, *, epsilon: float = EPSILON
+    reference: pd.Series,
+    current: pd.Series,
+    *,
+    top_k: int = DEFAULT_PSI_TOP_K,
+    epsilon: float = EPSILON,
 ) -> float:
     """Calculate PSI for a categorical feature.
 
-    PSI is calculated over the union of categories, with a small additive
-    correction so categories absent from one sample remain measurable.
+    The top ``top_k`` categories are selected from the reference sample.
+    Every other category in both samples is grouped into ``OTHER``. This
+    reduces noise from many tiny bins while preserving a signal when a
+    substantial amount of traffic moves to rare or new categories.
     """
+    if top_k < 1:
+        raise ValueError("top_k must be at least one")
     if epsilon <= 0:
         raise ValueError("epsilon must be greater than zero")
     reference, current = _validate_samples(reference, current)
-    categories = sorted(set(reference) | set(current), key=str)
+    top_categories = reference.value_counts().head(top_k).index.tolist()
+    reference = reference.where(reference.isin(top_categories), OTHER_CATEGORY)
+    current = current.where(current.isin(top_categories), OTHER_CATEGORY)
+    categories = [*top_categories]
+    if OTHER_CATEGORY not in categories:
+        categories.append(OTHER_CATEGORY)
     reference_proportions = reference.value_counts(normalize=True).reindex(
         categories, fill_value=0.0
     )
@@ -56,6 +74,29 @@ def population_stability_index(
             (current_proportions - reference_proportions)
             * np.log(current_proportions / reference_proportions)
         ).sum()
+    )
+
+
+def jensen_shannon_divergence(
+    reference: pd.Series, current: pd.Series, *, epsilon: float = EPSILON
+) -> float:
+    """Calculate the bounded, symmetric JS divergence for a categorical feature."""
+    if epsilon <= 0:
+        raise ValueError("epsilon must be greater than zero")
+    reference, current = _validate_samples(reference, current)
+    categories = sorted(set(reference) | set(current), key=str)
+    reference_proportions = reference.value_counts(normalize=True).reindex(
+        categories, fill_value=0.0
+    )
+    current_proportions = current.value_counts(normalize=True).reindex(
+        categories, fill_value=0.0
+    )
+    reference_proportions = reference_proportions.to_numpy(dtype=float) + epsilon
+    current_proportions = current_proportions.to_numpy(dtype=float) + epsilon
+    reference_proportions /= reference_proportions.sum()
+    current_proportions /= current_proportions.sum()
+    return float(
+        jensenshannon(reference_proportions, current_proportions, base=2.0) ** 2
     )
 
 
@@ -79,17 +120,22 @@ def calculate_drift(
     categorical_features: list[str] | tuple[str, ...] = DEFAULT_CATEGORICAL_FEATURES,
     numerical_features: list[str] | tuple[str, ...] = DEFAULT_NUMERICAL_FEATURES,
     psi_threshold: float = DEFAULT_PSI_THRESHOLD,
+    psi_top_k: int = DEFAULT_PSI_TOP_K,
+    js_threshold: float = DEFAULT_JS_THRESHOLD,
     ks_p_value_threshold: float = DEFAULT_KS_P_VALUE_THRESHOLD,
+    ks_stat_threshold: float = DEFAULT_KS_STAT_THRESHOLD,
 ) -> pd.DataFrame:
     """Calculate one drift result per requested feature.
 
     Returns columns ``feature``, ``test``, ``statistic``, ``p_value`` and
-    ``drifted``. A PSI result is drifted when PSI is at least
-    ``psi_threshold``; a KS result is drifted when its p-value is below
-    ``ks_p_value_threshold``.
+    ``drifted``. PSI and JS results are drifted when their divergence is at
+    least its configured threshold; KS results are drifted when their p-value
+    is below ``ks_p_value_threshold``.
     """
-    if psi_threshold < 0 or ks_p_value_threshold < 0:
+    if psi_threshold < 0 or js_threshold < 0 or ks_p_value_threshold < 0:
         raise ValueError("Drift thresholds must not be negative")
+    if psi_top_k < 1:
+        raise ValueError("psi_top_k must be at least one")
     if reference.empty or current.empty:
         raise ValueError("Reference and current data must not be empty")
 
@@ -97,7 +143,9 @@ def calculate_drift(
     for feature in categorical_features:
         if feature not in reference or feature not in current:
             raise ValueError(f"Feature {feature!r} is missing from one of the datasets")
-        psi = population_stability_index(reference[feature], current[feature])
+        psi = population_stability_index(
+            reference[feature], current[feature], top_k=psi_top_k
+        )
         results.append(
             {
                 "feature": feature,
@@ -105,6 +153,16 @@ def calculate_drift(
                 "statistic": psi,
                 "p_value": np.nan,
                 "drifted": psi >= psi_threshold,
+            }
+        )
+        js = jensen_shannon_divergence(reference[feature], current[feature])
+        results.append(
+            {
+                "feature": feature,
+                "test": "JS",
+                "statistic": js,
+                "p_value": np.nan,
+                "drifted": js >= js_threshold,
             }
         )
 
@@ -120,7 +178,9 @@ def calculate_drift(
                 "test": "KS",
                 "statistic": statistic,
                 "p_value": p_value,
-                "drifted": p_value < ks_p_value_threshold,
+                "drifted": bool(
+                    p_value < ks_p_value_threshold and statistic >= ks_stat_threshold
+                ),
             }
         )
     return pd.DataFrame(
@@ -145,6 +205,8 @@ def main() -> None:
     )
     parser.add_argument("--numerical", nargs="*", default=DEFAULT_NUMERICAL_FEATURES)
     parser.add_argument("--psi-threshold", type=float, default=DEFAULT_PSI_THRESHOLD)
+    parser.add_argument("--psi-top-k", type=int, default=DEFAULT_PSI_TOP_K)
+    parser.add_argument("--js-threshold", type=float, default=DEFAULT_JS_THRESHOLD)
     parser.add_argument(
         "--ks-p-value-threshold",
         type=float,
@@ -159,6 +221,8 @@ def main() -> None:
         categorical_features=args.categorical,
         numerical_features=args.numerical,
         psi_threshold=args.psi_threshold,
+        psi_top_k=args.psi_top_k,
+        js_threshold=args.js_threshold,
         ks_p_value_threshold=args.ks_p_value_threshold,
     )
     if args.output:
