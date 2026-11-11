@@ -81,17 +81,22 @@ cross_val_score(pipeline, train, train["ARR_DELAY_CLASS"], cv=cv, scoring="f1_ma
 ### Feature drift detection
 
 Compare an incoming CSV or Parquet batch with the 2022-2023 reference data
-using PSI for categorical features and a two-sample KS test for numeric
-features:
+using PSI and Jensen-Shannon divergence for categorical features and a
+two-sample KS test for numeric features:
 
 ```bash
 uv run python -m src.monitoring.drift_detection \
   --current data/monitoring/recent_traffic.parquet
 ```
 
-The command prints one result per feature. PSI values at least `0.2` and KS
-p-values below `0.05` are marked as drifted. Use `--output path/to/results.csv`
-to save the report, or pass `--categorical` and `--numerical` to select columns.
+The command prints one result per test and feature. PSI values at least `0.2`,
+Jensen-Shannon divergence values at least `0.1`, and KS p-values below `0.05`
+are marked as drifted. JS divergence is symmetric and bounded between 0 and 1,
+which complements PSI's sensitivity to relative category changes. Use
+`--psi-top-k` to change the default 25 reference categories retained for PSI;
+all other categories are grouped into `OTHER`. Use
+`--output path/to/results.csv` to save the report, or pass `--categorical` and
+`--numerical` to select columns.
 
 Notebooks: `01_eda_and_features.ipynb` (raw EDA), `02_features_visualization.ipynb` (features vs delay class).
 
