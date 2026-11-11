@@ -78,6 +78,21 @@ cross_val_score(pipeline, train, train["ARR_DELAY_CLASS"], cv=cv, scoring="f1_ma
 ```
 `uv run python src/data/split.py` prints the months and row counts of each split.
 
+### Feature drift detection
+
+Compare an incoming CSV or Parquet batch with the 2022-2023 reference data
+using PSI for categorical features and a two-sample KS test for numeric
+features:
+
+```bash
+uv run python -m src.monitoring.drift_detection \
+  --current data/monitoring/recent_traffic.parquet
+```
+
+The command prints one result per feature. PSI values at least `0.2` and KS
+p-values below `0.05` are marked as drifted. Use `--output path/to/results.csv`
+to save the report, or pass `--categorical` and `--numerical` to select columns.
+
 Notebooks: `01_eda_and_features.ipynb` (raw EDA), `02_features_visualization.ipynb` (features vs delay class).
 
 ### DVC Quick Guide
