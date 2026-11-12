@@ -16,14 +16,13 @@ import os
 import sys
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import mlflow
 import pandas as pd
+import yaml
 from dotenv import load_dotenv
 from mlflow.models import infer_signature
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -34,7 +33,6 @@ from sklearn.metrics import (
     f1_score,
     precision_recall_fscore_support,
 )
-
 from sklearn.pipeline import Pipeline
 
 from src.data.preprocess import MODERATE, ON_TIME, SEVERE, TARGET_COLUMN
