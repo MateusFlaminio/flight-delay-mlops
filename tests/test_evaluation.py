@@ -23,7 +23,7 @@ def local_mlflow(monkeypatch, tmp_path):
     fresh MLflow database for each test, deleted after
     """
     monkeypatch.chdir(tmp_path)
-    mlflow.set_tracking_uri(f"sqlite:///{tmp_path} /mlflow.db")
+    mlflow.set_tracking_uri(f"sqlite:///{tmp_path}/mlflow.db")
     yield
     mlflow.set_tracking_uri(None)  # reset to default
 
