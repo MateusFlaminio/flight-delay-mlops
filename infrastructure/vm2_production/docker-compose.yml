@@ -14,9 +14,15 @@ services:
       - MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI}
       - MLFLOW_MODEL_NAME=${MLFLOW_MODEL_NAME}
       - MODEL_ALIAS=production
+      - REQUEST_LOG_DIR=/data/request_logs
+    volumes:
+      - request_logs:/data/request_logs
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 15s
+
+volumes:
+  request_logs:
