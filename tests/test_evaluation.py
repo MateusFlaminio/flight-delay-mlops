@@ -5,12 +5,16 @@ Test for historic metric calculation (src/monitoring/evaluation.py)
 import math
 
 import mlflow
+import pandas as pd
 import pytest
 
 from src.monitoring.evaluation import (
     LABELS,
     MONITORING_EXPERIMENT_NAME,
     compute_round_metrics,
+    evaluate_round,
+    join_predictions_with_ground_truth,
+    load_request_logs,
     log_round_metrics,
 )
 
@@ -75,3 +79,85 @@ def test_log_round_metrics_creates_run(local_mlflow):
     exp = mlflow.get_experiment(run.info.experiment_id)
     assert exp.name == MONITORING_EXPERIMENT_NAME
     assert LABELS == [ON, MOD, SEV]
+
+
+def flight(carrier="AA", dep=900, date="2026-01-05", **extra):
+    return {
+        "FL_DATE": date,
+        "OP_UNIQUE_CARRIER": carrier,
+        "ORIGIN": "JFK",
+        "DEST": "LAX",
+        "CRS_DEP_TIME": dep,
+        **extra,
+    }
+
+
+def logged(prediction, received_at="2026-01-05T10:00:00Z", model_version=3, **kw):
+    return flight(
+        **kw,
+        request_id="r1",
+        row_index=0,
+        received_at=received_at,
+        model_version=model_version,
+        prediction=prediction,
+    )
+
+
+def test_load_request_logs_reads_all_days_and_keeps_times_as_ints(tmp_path):
+    for day in ("2026-01-05", "2026-01-06"):
+        pd.DataFrame([logged(ON)]).to_json(
+            tmp_path / f"requests-{day}.jsonl", orient="records", lines=True
+        )
+    logs = load_request_logs(tmp_path)
+    assert len(logs) == 2
+    assert logs["CRS_DEP_TIME"].tolist() == [900, 900]
+
+
+def test_join_normalizes_dates_and_label_codes():
+    preds = pd.DataFrame([logged(ON, carrier="AA"), logged(SEV, carrier="DL")])
+    truth = pd.DataFrame(
+        [
+            flight(carrier="AA", date="1/5/2026 12:00:00 AM", ARR_DELAY_CLASS=1),
+            flight(carrier="DL", date="1/5/2026 12:00:00 AM", ARR_DELAY_CLASS=2),
+        ]
+    )
+    joined = join_predictions_with_ground_truth(preds, truth, round_id=1)
+    assert sorted(zip(joined.OP_UNIQUE_CARRIER, joined.y_true, joined.y_pred)) == [
+        ("AA", ON, ON),
+        ("DL", MOD, SEV),
+    ]
+    assert set(joined.round_id) == {1}
+
+
+def test_join_keeps_latest_prediction_for_repeated_flight():
+    preds = pd.DataFrame(
+        [
+            logged(MOD, received_at="2026-01-05T10:00:00Z"),
+            logged(ON, received_at="2026-01-05T11:00:00Z"),
+        ]
+    )
+    truth = pd.DataFrame([flight(ARR_DELAY_CLASS=1)])
+    assert join_predictions_with_ground_truth(preds, truth, 1).y_pred.tolist() == [ON]
+
+
+def test_join_drops_ambiguous_labels():
+    preds = pd.DataFrame([logged(ON)])
+    truth = pd.DataFrame([flight(ARR_DELAY_CLASS=1), flight(ARR_DELAY_CLASS=3)])
+    assert join_predictions_with_ground_truth(preds, truth, 1).empty
+
+
+def test_evaluate_round_logs_one_run_per_model_version(local_mlflow):
+    preds = pd.DataFrame(
+        [
+            logged(ON, carrier="AA", model_version=3),
+            logged(ON, carrier="DL", model_version=4),
+        ]
+    )
+    truth = pd.DataFrame(
+        [flight(carrier=c, ARR_DELAY_CLASS=1) for c in ("AA", "DL", "UA")]
+    )
+    run_ids = evaluate_round(preds, truth, round_id="2")
+    assert set(run_ids) == {"3", "4"}
+    run = mlflow.get_run(run_ids["3"])
+    assert run.data.tags["round_id"] == "2"
+    assert run.data.metrics["label_coverage"] == pytest.approx(2 / 3)
