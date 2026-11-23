@@ -62,5 +62,22 @@ jobs:
 
       - name: Verify Live Service Health
         run: |
-          curl -f --retry 10 --retry-all-errors --retry-delay 3 http://localhost:8000/health || (echo "Production health check failed!" && exit 1)
-          echo "Production deployment on VM2 verified!"
+          # /health returns 503 until the model is loaded from MLflow
+          curl -f --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8000/health || (echo "Production health check failed!" && exit 1)
+          echo "Verifying /classify inference..."
+          curl -f -X POST http://localhost:8000/classify \
+            -H "Content-Type: application/json" \
+                     -d '{"instances": [{
+           "DAY_OF_WEEK": 1,
+           "FL_DATE": "2024-01-15",
+           "OP_UNIQUE_CARRIER": "AA",
+           "ORIGIN": "JFK",
+           "ORIGIN_CITY_NAME": "New York, NY",
+           "DEST": "LAX",
+           "DEST_CITY_NAME": "Los Angeles, CA",
+           "CRS_DEP_TIME": 800,
+           "CRS_ARR_TIME": 1100,
+           "DISTANCE": 2475.0
+          }]}'
+
+
