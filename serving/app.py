@@ -5,7 +5,7 @@ from typing import Any
 
 import mlflow
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 
 from serving.schemas import BatchInferenceRequest, BatchInferenceResponse
 
@@ -20,29 +20,50 @@ DEFAULT_MODEL_NAME = "flight_delay_model"
 DEFAULT_MODEL_ALIAS = "production"
 
 
-def model_uri() -> str:
+def model_name_and_alias() -> tuple[str, str]:
+    """
+    Return the model name and alias to use for MLflow. The model name is taken from the environment variable MLFLOW_MODEL_NAME, or defaults to DEFAULT_MODEL_NAME.
+    The alias is taken from the environment variable MODEL_ALIAS, or defaults to DEFAULT_MODEL_ALIAS.
+    """
     name = os.getenv("MLFLOW_MODEL_NAME") or DEFAULT_MODEL_NAME
     alias = os.getenv("MODEL_ALIAS") or DEFAULT_MODEL_ALIAS
+    return name, alias
 
+
+def model_uri() -> str:
+    """
+    Return the MLflow model URI for the model to use. The URI is of the form "models:/<model_name>@<alias>", where <model_name> and <alias> are obtained from model_name_and_alias().
+    """
+    name, alias = model_name_and_alias()
     return f"models:/{name}@{alias}"
 
 
-def load_model() -> Any:
-    """Pull the model from the MLflow server."""
+def load_model() -> tuple[Any, str]:
+    """
+    pull model from Mlflow server
+    Returns:
+        model: the loaded model
+        model_uri: the URI of the model
+    """
     tracking_uri = os.getenv("MLFLOW_TRACKING_URI")
     if tracking_uri:
         mlflow.set_tracking_uri(tracking_uri)
-    uri = model_uri()
-    logger.info("Loading model %s", uri)
+    name, alias = model_name_and_alias()
 
-    return mlflow.pyfunc.load_model(uri)
+    # Resolve the alias to a fixed version first, so /health reports
+    # the same model that /classify will use, even if the alias is moved in between.
+    version = mlflow.MlflowClient().get_model_version_by_alias(name, alias).version
+    uri = f"models:/{name}/{version}"
+    logger.info("Loading model %s (%s@%s)", uri, name, alias)
+    return mlflow.pyfunc.load_model(uri), str(version)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.model = None
+    app.state.model_version = None
     try:
-        app.state.model = load_model()
+        app.state.model, app.state.model_version = load_model()
         logger.info("Model loaded")
     except Exception:
         # Keep the service up so /health can report the problem; /classify returns 503.
@@ -68,9 +89,20 @@ def to_label(prediction: Any) -> str:
 
 
 @app.get("/health")
-def health_check() -> dict[str, str]:
-    """Health check endpoint"""
-    return {"status": "healthy"}
+def health_check(response: Response) -> dict[str, Any]:
+    """
+    Healthy if the model is loaded, 503 otherwise!
+    Deploys checks must be able to check this (teach did talk about that, i forgot to write it down)
+    """
+    model_loaded = getattr(app.state, "model", None) is not None
+    if not model_loaded:
+        response.status_code = 503
+    return {
+        "status": "healthy" if model_loaded else "unhealthy",
+        "model_loaded": model_loaded,
+        "model_uri": model_uri(),
+        "model_version": getattr(app.state, "model_version", None),
+    }
 
 
 @app.post("/classify", response_model=BatchInferenceResponse)
