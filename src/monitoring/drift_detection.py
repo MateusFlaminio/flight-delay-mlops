@@ -1,7 +1,8 @@
 """Statistical tests for detecting drift in incoming flight features.
 
 The reference data should be the same 2022-2023 data used to train the model.
-Incoming traffic can be supplied as a DataFrame or as a CSV/Parquet file.
+Incoming traffic can be supplied as a DataFrame, CSV/Parquet file, JSONL file,
+or directory containing ``requests-*.jsonl`` files.
 """
 
 from __future__ import annotations
@@ -189,11 +190,31 @@ def calculate_drift(
 
 
 def _read_table(path: Path) -> pd.DataFrame:
+    if path.is_dir():
+        jsonl_files = sorted(path.glob("requests-*.jsonl"))
+        if not jsonl_files:
+            raise ValueError(f"No requests-*.jsonl files found in directory {path}")
+        return pd.concat(
+            [
+                pd.read_json(
+                    jsonl_file,
+                    lines=True,
+                    dtype=False,
+                    convert_dates=False,
+                )
+                for jsonl_file in jsonl_files
+            ],
+            ignore_index=True,
+        )
     if path.suffix.lower() in {".parquet", ".pq"}:
         return pd.read_parquet(path)
     if path.suffix.lower() == ".csv":
         return pd.read_csv(path)
-    raise ValueError(f"Unsupported input format {path.suffix!r}; use CSV or Parquet")
+    if path.suffix.lower() == ".jsonl":
+        return pd.read_json(path, lines=True, dtype=False, convert_dates=False)
+    raise ValueError(
+        f"Unsupported input format {path.suffix!r}; use CSV, Parquet, or JSONL"
+    )
 
 
 def main() -> None:
@@ -211,6 +232,11 @@ def main() -> None:
         "--ks-p-value-threshold",
         type=float,
         default=DEFAULT_KS_P_VALUE_THRESHOLD,
+    )
+    parser.add_argument(
+        "--ks-stat-threshold",
+        type=float,
+        default=DEFAULT_KS_STAT_THRESHOLD,
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
