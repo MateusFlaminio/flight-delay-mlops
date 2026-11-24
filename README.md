@@ -80,14 +80,24 @@ cross_val_score(pipeline, train, train["ARR_DELAY_CLASS"], cv=cv, scoring="f1_ma
 
 ### Feature drift detection
 
-Compare an incoming CSV or Parquet batch with the 2022-2023 reference data
-using PSI and Jensen-Shannon divergence for categorical features and a
-two-sample KS test for numeric features:
+Compare an incoming CSV or Parquet batch, a single JSONL file, or a directory
+containing `requests-*.jsonl` files with the 2022-2023 reference data using PSI
+and Jensen-Shannon divergence for categorical features and a two-sample KS test
+for numeric features:
 
 ```bash
 uv run python -m src.monitoring.drift_detection \
   --current data/monitoring/recent_traffic.parquet
 ```
+
+For a directory of JSONL request logs, pass the directory as `--current`:
+
+```bash
+uv run python -m src.monitoring.drift_detection \
+  --current data/monitoring/request_logs/
+```
+
+Only files matching `requests-*.jsonl` in that directory are read.
 
 The command prints one result per test and feature. PSI values at least `0.2`,
 Jensen-Shannon divergence values at least `0.1`, and KS p-values below `0.05`
