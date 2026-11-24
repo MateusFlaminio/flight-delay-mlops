@@ -48,6 +48,21 @@ services:
     networks:
       - mlflow-net
 
+  dvc-worker:
+    build:
+      context: ../..                     # git + dvc are here
+      dockerfile: serving/Dockerfile
+    profiles: ["jobs"]
+    entrypoint: []                       # so `run ... sh script.sh` isn't hijacked by the image's entrypoint
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /app
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      HOME: /tmp
+    volumes:
+      - ../..:/app                       # whole repo root, includes staging/ and data/
+
 volumes:
   postgres_data:
   mlflow_artifacts:

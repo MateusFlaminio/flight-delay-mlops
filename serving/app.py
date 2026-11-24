@@ -1,11 +1,14 @@
+import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 
 import mlflow
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Response
 from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 
@@ -28,6 +31,25 @@ PREDICTION_COUNTER = Counter(
     "Total number of predictions made by the model",
     ["predicted_class"],
 )
+
+INFERENCE_LOG_PATH = "/app/data/inference/active.jsonl"
+LABELS_LOG_PATH = "/app/data/inference/active_labels.jsonl"
+
+
+def log_inference(
+    records: list[dict[str, Any]], path: str = INFERENCE_LOG_PATH
+) -> None:
+    """Append one JSON line per prediction. Never raises, so logging can't break the API."""
+    try:
+        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
+        # Open, append, close on every call so the VM2 cron rotation works.
+        fd = os.open(INFERENCE_LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, payload.encode())
+        finally:
+            os.close(fd)
+    except Exception:
+        logger.exception("Failed to write inference log")
 
 
 def model_name_and_alias() -> tuple[str, str]:
@@ -120,8 +142,27 @@ def health_check(response: Response) -> dict[str, Any]:
     }
 
 
+@app.post("/labels", status_code=200)
+def labels(
+    request: GroundTruthRequest, background_tasks: BackgroundTasks
+) -> dict[str, int]:
+    """Receive actual outcomes; stored as-is, joined to predictions later on VM1."""
+    now = datetime.now(timezone.utc).isoformat()
+    background_tasks.add_task(
+        log_inference,
+        [
+            {"request_id": a.request_id, "received_at": now, "labels": a.actual}
+            for a in request.answers
+        ],
+        LABELS_LOG_PATH,
+    )
+    return {"accepted": len(request.answers)}
+
+
 @app.post("/classify", response_model=BatchInferenceResponse)
-def classify(request: BatchInferenceRequest) -> BatchInferenceResponse:
+def classify(
+    request: BatchInferenceRequest, background_tasks: BackgroundTasks
+) -> BatchInferenceResponse:
     """Classify a batch of flights; output order matches input order."""
     if not request.instances:
         return BatchInferenceResponse(classifications=[])
@@ -142,5 +183,21 @@ def classify(request: BatchInferenceRequest) -> BatchInferenceResponse:
     except Exception as exc:
         logger.exception("Inference failed")
         raise HTTPException(status_code=500, detail="Inference failed") from exc
+
+    # Log after the response is sent
+    background_tasks.add_task(
+        log_inference,
+        [
+            {
+                "request_id": "CODE",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "model_name": model_name_and_alias()[0],
+                "model_version": app.state.model_version,
+                "batch": instance.model_dump(mode="json"),
+                "prediction": label,
+            }
+            for instance, label in zip(request.instances, labels)
+        ],
+    )
 
     return BatchInferenceResponse(classifications=labels)
