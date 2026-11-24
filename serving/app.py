@@ -30,7 +30,6 @@ PREDICTION_COUNTER = Counter(
 )
 
 
-
 def model_name_and_alias() -> tuple[str, str]:
     """
     Return the model name and alias to use for MLflow. The model name is taken from the environment variable MLFLOW_MODEL_NAME, or defaults to DEFAULT_MODEL_NAME.
