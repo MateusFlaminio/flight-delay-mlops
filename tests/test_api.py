@@ -26,12 +26,22 @@ def read_logged_lines(directory) -> list[dict]:
     return lines
 
 
-def test_health_check() -> None:
-    """Ensure the health endpoint returns 200 OK and healthy status."""
-    response = client.get("/health")
-
+def test_health_check_with_model_is_healthy() -> None:
+    app.state.model, app.state.model_version = object(), "7"
+    try:
+        response = client.get("/health")
+    finally:
+        app.state.model, app.state.model_version = None, None
     assert response.status_code == 200
-    assert response.json() == {"status": "healthy"}
+    assert response.json()["status"] == "healthy"
+    assert response.json()["model_version"] == "7"
+
+
+def test_health_check_without_model_returns_503() -> None:
+    app.state.model = None
+    response = client.get("/health")
+    assert response.status_code == 503
+    assert response.json()["model_loaded"] is False
 
 
 def valid_flight_record() -> dict[str, object]:

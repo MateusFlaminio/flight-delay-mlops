@@ -7,7 +7,9 @@ without needing the MLflow server on VM1.
 import mlflow
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 
+from serving.app import app
 from serving.schemas import FlightRecord
 from src.data.preprocess import TARGET_COLUMN
 from src.models.registry import (
@@ -15,7 +17,14 @@ from src.models.registry import (
     production_model_uri,
     set_staging,
 )
-from src.models.train import CLASS_NAMES, INPUT_COLUMNS, train
+from src.models.train import (
+    CLASS_NAMES,
+    INPUT_COLUMNS,
+    QualityGateError,
+    check_quality_gate,
+    evaluate,
+    train,
+)
 
 
 @pytest.fixture
@@ -63,6 +72,7 @@ def test_train_register_promote_and_load(data_path, local_mlflow):
         model_name="test_model",
         promote=True,
         params={"max_iter": 5},
+        gate=None,
     )
     assert current_production_version("test_model").version == int(version)
 
@@ -74,7 +84,11 @@ def test_train_register_promote_and_load(data_path, local_mlflow):
 
 def test_stage_does_not_touch_production(data_path, local_mlflow):
     version = train(
-        data_path=data_path, model_name="test_model", stage=True, params={"max_iter": 5}
+        data_path=data_path,
+        model_name="test_model",
+        stage=True,
+        params={"max_iter": 5},
+        gate=None,
     )
     client = mlflow.MlflowClient()
 
@@ -85,12 +99,101 @@ def test_stage_does_not_touch_production(data_path, local_mlflow):
 
 def test_set_staging_moves_alias(data_path, local_mlflow):
     first = train(
-        data_path=data_path, model_name="m", stage=True, params={"max_iter": 5}
+        data_path=data_path,
+        model_name="m",
+        stage=True,
+        params={"max_iter": 5},
+        gate=None,
     )
-    second = train(data_path=data_path, model_name="m", params={"max_iter": 5})
+    second = train(
+        data_path=data_path, model_name="m", params={"max_iter": 5}, gate=None
+    )
 
     set_staging("m", second)
 
     client = mlflow.MlflowClient()
     assert client.get_model_version_by_alias("m", "staging").version == int(second)
     assert first != second
+
+
+def test_evaluate_logs_every_class():
+    y_true = ["on_time", "moderate_delay", "severe_delay", "on_time"]
+    y_pred = ["on_time", "moderate_delay", "on_time", "on_time"]
+
+    metrics = evaluate(y_true, y_pred)
+    assert metrics["test_recall_severe_delay"] == 0
+    assert metrics["test_pred_share_on_time"] == 0.75
+    for label in CLASS_NAMES.values():
+        assert f"test_f1_{label}" in metrics
+
+
+def test_quality_gate_rejects_model_that_never_predicts_a_class():
+    y_true = ["on_time"] * 8 + ["moderate_delay", "severe_delay"]
+    problems = check_quality_gate(evaluate(y_true, ["on_time"] * 10))
+    assert any("moderate_delay" in p for p in problems)
+    assert any("severe_delay" in p for p in problems)
+
+
+def test_failed_gate_registers_nothing(data_path, local_mlflow):
+    with pytest.raises(QualityGateError):
+        train(
+            data_path=data_path,
+            model_name="test_model",
+            promote=True,
+            params={"max_iter": 5},
+            gate={"min_f1_macro": 1.01, "min_pred_share": 0.0},
+        )
+    client = mlflow.MlflowClient()
+    assert client.search_model_versions("name='test_model'") == []
+    exp = client.get_experiment_by_name("flight-delay-baseline")
+    assert (
+        client.search_runs(exp.experiment_id)[0].data.tags["quality_gate"] == "failed"
+    )
+
+
+def test_api_serves_the_production_model_from_mlflow(
+    data_path, local_mlflow, monkeypatch
+):
+    version = train(
+        data_path=data_path,
+        model_name="test_model",
+        promote=True,
+        params={"max_iter": 5},
+        gate=None,
+    )
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", mlflow.get_tracking_uri())
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "test_model")
+    monkeypatch.delenv("MODEL_ALIAS", raising=False)
+
+    rows = pd.read_parquet(data_path)[INPUT_COLUMNS].head(5)
+    rows["FL_DATE"] = pd.to_datetime(
+        rows["FL_DATE"], format="%m/%d/%Y %I:%M:%S %p"
+    ).dt.strftime("%Y-%m-%d")
+
+    with TestClient(app) as client:  # "with" runs startup, which loads the model
+        health = client.get("/health")
+        response = client.post(
+            "/classify", json={"instances": rows.to_dict(orient="records")}
+        )
+    app.state.model = None
+
+    assert health.status_code == 200
+    assert health.json()["model_version"] == version
+    assert response.status_code == 200
+    labels = response.json()["classifications"]
+    assert len(labels) == 5
+    assert set(labels) <= set(CLASS_NAMES.values())
+
+
+def test_run_logs_data_provenance(data_path, local_mlflow):
+    train(
+        data_path=data_path, model_name="test_model", params={"max_iter": 5}, gate=None
+    )
+    client = mlflow.MlflowClient()
+    run = client.search_runs(
+        client.get_experiment_by_name("flight-delay-baseline").experiment_id
+    )[0]
+    assert run.data.params["sample_frac"] == "1.0"
+    assert run.data.params["train_months"] == "2022-01..2022-02"
+    assert run.data.params["test_months"] == "2022-03..2022-03"
+    assert "data_md5" in run.data.tags

@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 15s # How often to scrape targets
+  evaluation_interval: 15s # How often to evaluate alerting rules
+
+scrape_configs:
+  # Scrape Prometheus itself
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # Scrape the FastAPI Inference Service
+  - job_name: 'fastapi_model_serving'
+    metrics_path: '/metrics'
+    static_configs:
+      # We use the Docker service name 'serving-api' to route internally
+      - targets: ['serving-api:8000']
