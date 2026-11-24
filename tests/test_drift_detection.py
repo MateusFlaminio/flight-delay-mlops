@@ -3,11 +3,36 @@ import pandas as pd
 import pytest
 
 from src.monitoring.drift_detection import (
+    _read_table,
     calculate_drift,
     jensen_shannon_divergence,
     kolmogorov_smirnov_test,
     population_stability_index,
 )
+
+
+def test_read_table_reads_jsonl_without_type_or_date_conversion(tmp_path) -> None:
+    jsonl_path = tmp_path / "requests-1.jsonl"
+    jsonl_path.write_text(
+        '{"flight_id":"00123","timestamp":"2024-01-02T03:04:05"}\n',
+        encoding="utf-8",
+    )
+
+    result = _read_table(jsonl_path)
+
+    assert result.to_dict("records") == [
+        {"flight_id": "00123", "timestamp": "2024-01-02T03:04:05"}
+    ]
+
+
+def test_read_table_reads_matching_jsonl_files_from_directory(tmp_path) -> None:
+    (tmp_path / "requests-2.jsonl").write_text('{"flight_id":"2"}\n', encoding="utf-8")
+    (tmp_path / "requests-1.jsonl").write_text('{"flight_id":"1"}\n', encoding="utf-8")
+    (tmp_path / "other.jsonl").write_text('{"flight_id":"ignored"}\n', encoding="utf-8")
+
+    result = _read_table(tmp_path)
+
+    assert result.to_dict("records") == [{"flight_id": "1"}, {"flight_id": "2"}]
 
 
 def test_population_stability_index_is_zero_for_identical_categories() -> None:
