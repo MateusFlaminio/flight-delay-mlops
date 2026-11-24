@@ -8,7 +8,6 @@ from typing import Any
 import mlflow
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Response
-from mlflow import MlflowClient
 from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 
@@ -50,6 +49,7 @@ def model_uri() -> str:
     """
     name, alias = model_name_and_alias()
     return f"models:/{name}@{alias}"
+
 
 def load_model() -> tuple[Any, str]:
     """
