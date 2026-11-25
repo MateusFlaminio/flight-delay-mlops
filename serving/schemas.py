@@ -40,7 +40,12 @@ class FlightRecord(BaseModel):
 
 class BatchInferenceRequest(BaseModel):
     instances: list[FlightRecord]
+    request_id: str
+    mode: str = "live"
 
 
 class BatchInferenceResponse(BaseModel):
     classifications: list[Literal["on_time", "moderate_delay", "severe_delay"]]
+class GroundTruthRequest(BaseModel):
+    request_id: str
+    actuals: list[Literal["on_time", "moderate_delay", "severe_delay"]]

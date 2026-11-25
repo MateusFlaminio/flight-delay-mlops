@@ -22,20 +22,31 @@ sudo chmod 2775 "$DATA_DIR"
 chmod 755 "$DATA_DIR/ready"     # only the host user writes here (rsync deletes from it)
 
 # --- 2. Rotation script -----------------------------------------------------
-# Moves active.jsonl into ready/ as .tmp, waits for in-flight writes to finish,
+# Moves active.jsonl and active_labels.jsonl into ready/ as .tmp, waits for in-flight writes to finish,
 # then renames to .jsonl. VM1 only pulls *.jsonl, so it never takes a partial batch.
 echo "==> Writing $ROTATE_SCRIPT"
-cat > "$ROTATE_SCRIPT" <<EOF
+cat > "$ROTATE_SCRIPT" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-D="$DATA_DIR"
-[ -s "\$D/active.jsonl" ] || exit 0          # nothing to rotate
-ts=\$(date +%Y%m%d_%H%M)
-mv "\$D/active.jsonl" "\$D/ready/batch_\$ts.jsonl.tmp"
-sleep 5
-mv "\$D/ready/batch_\$ts.jsonl.tmp" "\$D/ready/batch_\$ts.jsonl"
-echo "\$(date -u +%FT%TZ) rotated batch_\$ts.jsonl"
+D="__DATA_DIR__"
+ts=$(date +%Y%m%d_%H%M)
+moved=0
+# predictions -> batch_<ts>.jsonl, ground-truth answers -> labels_<ts>.jsonl
+for pair in "active.jsonl:batch" "active_labels.jsonl:labels"; do
+  src="$D/${pair%%:*}"; prefix="${pair##*:}"
+  if [ -s "$src" ]; then
+    mv "$src" "$D/ready/${prefix}_$ts.jsonl.tmp"
+    moved=1
+  fi
+done
+[ "$moved" -eq 1 ] || exit 0                 # nothing to rotate
+sleep 5                                      # let in-flight writes finish
+for f in "$D"/ready/*.jsonl.tmp; do
+  if [ -e "$f" ]; then mv "$f" "${f%.tmp}"; fi
+done
+echo "$(date -u +%FT%TZ) rotated $ts"
 EOF
+sed -i "s|__DATA_DIR__|$DATA_DIR|" "$ROTATE_SCRIPT"
 chmod +x "$ROTATE_SCRIPT"
 
 # --- 3. Cron (hourly, no duplicates) ----------------------------------------

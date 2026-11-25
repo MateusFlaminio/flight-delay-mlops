@@ -1,9 +1,14 @@
-"""Join logged predictions with ground-truth labels. Only rows that have BOTH go to data/joined/.
+"""Join logged predictions with ground-truth answers on request_id (one row per request).
 
-Unmatched predictions and labels wait in data/pending/ (local to VM1, not tracked by DVC)
-until their counterpart arrives in a later batch.
+Only requests that have BOTH a prediction record and an answer record go to data/joined/.
+Unmatched records wait in data/pending/ (local to VM1, not tracked by DVC) until their
+counterpart arrives in a later batch.
 
-Safe to re-run: rows already present in data/joined/ are never written twice.
+Each request keeps its list columns: `instances` and `predictions` (from VM2's prediction log)
+and `actuals` (from the answer log), all in the same order. Explode them when building
+training data.
+
+Safe to re-run: requests already present in data/joined/ are never written twice.
 """
 import glob
 import json
@@ -24,7 +29,7 @@ def read_jsonl(paths):
     for path in paths:
         with open(path) as f:
             rows += [json.loads(line) for line in f if line.strip()]
-    # flatten nested dicts: batch.ORIGIN -> batch_ORIGIN
+    # flatten nested dicts only; lists (instances, predictions, actuals) are kept as-is
     return pd.json_normalize(rows, sep="_") if rows else pd.DataFrame()
 
 
@@ -70,24 +75,36 @@ def main():
     labels = labels[~labels["request_id"].isin(done)]
 
     if preds.empty or labels.empty:
-        joined = preds.iloc[0:0]
+        merged = preds.iloc[0:0]
     else:
-        joined = preds.merge(
-            labels[["request_id", "received_at", "actual"]].rename(
+        merged = preds.merge(
+            labels[["request_id", "received_at", "actuals"]].rename(
                 columns={"received_at": "label_received_at"}
             ),
             on="request_id",
             how="inner",
         )
 
-    # 1) write the joined batch, 2) update pending, 3) delete staging files
-    if not joined.empty:
-        name = datetime.now(timezone.utc).strftime("joined_%Y%m%d_%H%M%S.parquet")
-        tmp = f"{JOINED_DIR}/{name}.tmp"
-        joined.to_parquet(tmp, index=False)
-        os.replace(tmp, f"{JOINED_DIR}/{name}")
+    # Quarantine requests whose answer list length differs from the prediction list:
+    # the labels cannot be matched to flights safely.
+    if merged.empty:
+        joined, bad = merged, merged
+    else:
+        mismatch = merged["predictions"].map(len) != merged["actuals"].map(len)
+        joined, bad = merged[~mismatch], merged[mismatch]
 
-    matched = set(joined["request_id"]) if not joined.empty else set()
+    # 1) write the joined batch, 2) update pending, 3) delete staging files
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    if not joined.empty:
+        tmp = f"{JOINED_DIR}/joined_{stamp}.parquet.tmp"
+        joined.to_parquet(tmp, index=False)
+        os.replace(tmp, f"{JOINED_DIR}/joined_{stamp}.parquet")
+    if not bad.empty:
+        bad.to_parquet(f"{PENDING_DIR}/mismatched_{stamp}.parquet", index=False)
+        print(f"WARNING: {len(bad)} request(s) had different prediction/answer counts; "
+              f"quarantined in {PENDING_DIR}/mismatched_{stamp}.parquet")
+
+    matched = set(merged["request_id"]) if not merged.empty else set()
     save_or_remove(preds[~preds["request_id"].isin(matched)], PRED_PENDING)
     save_or_remove(labels[~labels["request_id"].isin(matched)], LABEL_PENDING)
 
@@ -95,8 +112,8 @@ def main():
         os.remove(path)
 
     print(
-        f"joined={len(joined)} pending_predictions={len(preds) - len(matched)} "
-        f"pending_labels={len(labels) - len(matched)}"
+        f"joined={len(joined)} mismatched={len(bad)} "
+        f"pending_predictions={len(preds) - len(matched)} pending_labels={len(labels) - len(matched)}"
     )
 
 

@@ -1,113 +1,91 @@
 # Live Inference Data Tracking Pipeline (Dockerized 2-VM Setup)
 
 ## Architecture Overview
-This pipeline captures live inference requests on **VM2** without adding latency to predictions, then pulls and versions the data on **VM1** using **DVC** (backed by S3). Both VMs run their services in Docker, while the host OS handles file rotation and `rsync` transfers.
+Live predictions and, later, ground-truth answers are captured on **VM2** without adding latency to predictions. **VM1** pulls both streams, joins them, and versions only the fully joined data with **DVC** (backed by S3). Both VMs run their services in Docker, while the host OS handles file rotation, `rsync` and scheduling (cron).
 
-* **VM2 (Inference & Prometheus — Docker):** Serves predictions and appends raw request data to a bind-mounted host directory. Holds no AWS/S3 credentials and no SSH write access to VM1.
-* **VM1 (MLflow & DVC — Docker):** Pulls completed batches from VM2 onto the host, converts them to Parquet, and versions/uploads them to S3 via DVC.
+* **VM2 (Inference & Prometheus, Docker):** Serves predictions, accepts ground-truth answers, and appends each to its own local log file. Holds no AWS/S3 credentials and no SSH access to VM1.
+* **VM1 (MLflow & DVC, Docker):** Pulls completed batches from VM2, joins predictions with answers, converts to Parquet, and versions/uploads the joined data to S3 via DVC.
 
----
-
-## Docker Setup Requirements
-
-### VM2 (Inference Container)
-Bind-mount a host directory into the inference container so logs survive container restarts and remain accessible to the host `cron` and `rsync`:
-```yaml
-# docker-compose.yml (VM2)
-services:
-  inference-api:
-    volumes:
-      - /var/data/inference:/app/data/inference
-
-```
-
-* **Permissions:** Ensure the user inside the container and the VM2 host user (used by `cron` and `rsync`) both have read/write permissions on `/var/data/inference`.
-
-### VM1 (DVC / Training Container)
-
-Bind-mount the pulled staging folder and your project/DVC repo into the VM1 container (along with AWS credentials via env vars or `~/.aws`):
-
-```yaml
-# docker-compose.yml (VM1)
-services:
-  mlops-worker:
-    volumes:
-      - ./staging:/app/staging
-      - ./repo:/app/repo
-
-```
+Prediction probabilities are not logged to files; they are tracked through Prometheus metrics.
 
 ---
 
-## End-to-End Workflow (Without VM2 Touching S3)
-
-1. **Capture (VM2 — Inside Inference Container)**
-* The inference endpoint returns the prediction immediately and uses a background task (e.g., FastAPI `BackgroundTasks`) to append one JSON object per line to `/app/data/inference/active.jsonl` (which writes directly to `/var/data/inference/active.jsonl` on the VM2 host).
-
-
-2. **Rotate (VM2 — Host Cron)**
-* On a schedule (e.g., hourly/daily), a cron job on the **VM2 host** atomically moves `active.jsonl` into a `ready/` folder so VM1 never pulls a file mid-write:
-```bash
-mv /var/data/inference/active.jsonl /var/data/inference/ready/batch_$(date +%Y%m%d_%H%M).jsonl
-
-```
-
-
-
-
-3. **Pull (VM1 — Host Cron)**
-* A cron job on the **VM1 host** pulls only completed files from VM2's host directory and removes them upon verified transfer:
-```bash
-rsync -avz --remove-source-files vm2_user@vm2_ip:/var/data/inference/ready/*.jsonl ./staging/
-
-```
-
-
-
-
-4. **Convert & Version (VM1 — Inside DVC Container)**
-* The same VM1 host cron job triggers the DVC container (e.g., via `docker compose exec -T mlops-worker ...`) to:
-1. Convert the `.jsonl` files in `/app/staging/` into an immutable Parquet file inside `/app/repo/data/inference/batch_YYYYMMDD_HHMM.parquet`.
-2. Run `dvc add data/inference && dvc push` to upload the new batch to S3.
-3. Commit the updated `data/inference.dvc` file to Git.
-
-
-* Inference batches remain separate from the training set until joined with ground-truth labels in a dedicated retraining pipeline.
-
-
+## Repository Layout (single Git + DVC repo at the root)
+* `infrastructure/vm1_tracking/`: VM1 compose file (Postgres, MLflow, `dvc-worker` job service), `.env`
+* `infrastructure/vm2_production/`: VM2 compose file
+* `serving/`: API (`/classify`, `/labels`) and its Dockerfile, reused by `dvc-worker`
+* `scripts/`: `ingest.sh` (job entrypoint), `join_and_stage.py` (join logic)
+* `staging/`: where pulled `.jsonl` files land (git-ignored)
+* `data/joined/`: joined Parquet batches, tracked by DVC
+* `data/pending/`: unmatched rows waiting for their counterpart (local, git-ignored)
+* Git holds only code and the small `.dvc` pointer files; data lives in S3.
 
 ---
 
-## Logged Schema (`.jsonl`)
+## Docker Setup
 
-Each line represents one inference request (or one record in a batch request):
+**VM2 (inference container):** bind-mount a host folder so logs survive restarts and stay reachable by host cron and `rsync`: `/var/data/inference` to `/app/data/inference`. The container user and the host user both need write access to it.
 
-```json
-{
-  "request_id": "a1b2c3d4-...",
-  "timestamp": "2026-11-24T17:30:00Z",
-  "model_name": "flight_delay_model",
-  "model_version": "3",
-  "schema_version": "1.0",
-  "features": { "OP_UNIQUE_CARRIER": "AA", "ORIGIN": "JFK", "DEST": "LAX" },
-  "prediction": "on_time",
-  "probabilities": { "on_time": 0.82, "moderate_delay": 0.14, "severe_delay": 0.04 },
-  "latency_ms": 12.4
-}
+**VM1 (`dvc-worker`):** a job container, not a long-running service. It sits behind a compose profile and is started with `docker compose run --rm` from cron. The whole repo root is bind-mounted, and AWS credentials are passed through environment variables. MLflow and Postgres run as normal services using named volumes.
 
-```
+---
 
-* **`request_id`:** Links predictions back to ground truth when actual outcomes arrive later.
-* **`model_version` & `schema_version`:** Tracks which model produced the prediction and guards against feature drift.
-* **`probabilities`:** Useful for detecting confidence drift before ground truth is available.
+## End-to-End Workflow
+
+1. **Predict and log (VM2, inside the API container).** `/classify` returns predictions plus a `request_id` per record. After responding, a background task appends one JSON line per prediction to `active.jsonl`. The file is opened and closed on every write so rotation works.
+2. **Receive answers (VM2).** `/ground-truth` (protected by an API key) appends each answer, keyed by `request_id`, to a separate `active_labels.jsonl`. Answers can arrive hours or days later and in any order.
+3. **Rotate (VM2 host cron, hourly).** Each non-empty active file is moved into `ready/` as `batch_<time>.jsonl` or `labels_<time>.jsonl`. Files are first renamed to `.tmp`, then to `.jsonl` after a short pause, so VM1 never pulls a half-written file.
+4. **Pull (VM1 host cron, every 30 min).** `rsync` pulls only completed `*.jsonl` files from VM2's `ready/` folder into `staging/` and removes them from VM2 after transfer. VM1 connects to VM2 over SSH; VM2 has no key to VM1.
+5. **Join and version (VM1 host cron, triggers the DVC container).**
+   1. Convert the new `.jsonl` files to dataframes.
+   2. Join predictions and answers on `request_id`.
+   3. Write only fully joined rows as a new immutable Parquet file in `data/joined/`.
+   4. Keep unmatched predictions and answers in `data/pending/` until their counterpart arrives.
+   5. Run `dvc add data/joined` and `dvc push` to upload to S3.
+   6. Commit the updated `.dvc` pointer file to Git (local commit, no data in Git).
+
+Joined rows are immutable: re-running is safe, and a later label for an already-joined `request_id` is ignored.
+
+---
+
+## Logged Schemas
+
+**Prediction line (`batch_*.jsonl`):** `request_id`, `timestamp`, `model_name`, `model_version`, `schema_version`, `features`, `prediction`, `latency_ms`.
+
+**Answer line (`labels_*.jsonl`):** `request_id`, `received_at`, `actual`.
+
+**Joined Parquet:** one row per prediction with its `actual` outcome and `label_received_at`.
+
+---
+
+## Scheduling and Setup
+* All scheduling is on the host OS via cron (no cron inside containers).
+* VM2: `vm2_setup.sh` creates the data folders, writes the rotation script, and installs the hourly rotation job.
+* VM1: `dvc_setup.sh` links VM1 to VM2 over SSH and installs the pull and ingest jobs. Docker is started separately.
+* Jobs use `flock` so runs never overlap, and write to log files.
+
+---
+
+## Security Notes
+* VM2 holds no AWS credentials and no SSH access to VM1.
+* VM2 SSH is allowed from VM1's IP only.
+* `/ground-truth` requires an API key, since bad labels would end up in training data.
+
+---
+
+## Known Limits
+* `data/pending/` exists only on VM1's disk and is not backed up, so unmatched rows are lost if it is deleted.
+* Predictions that never receive an answer stay pending indefinitely, unless an expiry rule is added.
+* Probabilities are not stored per request, only in Prometheus metrics.
 
 ---
 
 ## Alternatives Considered
 
-* **SQLite (WAL mode) on VM2:** A good alternative to `.jsonl` if multiple API workers write concurrently and risk interleaving file lines.
-* **Direct Parquet on VM2:** Avoided because Parquet is columnar and inefficient for single-request appends; conversion is deferred to VM1.
-* **Direct S3 Upload from VM2:** Avoided to keep AWS credentials off the public-facing inference server and prevent network issues from affecting API health.
-* **Message Queue (Kafka / RabbitMQ / Redis Streams):** Better suited for high-throughput, multi-node clusters, but unnecessary operational overhead for a 2-VM setup.
-* **Push from VM2 to VM1:** Viable via `rsync`, but a pull from VM1 is preferred so VM2 needs zero SSH keys to VM1.
-* **Cron Inside Containers:** Avoided because running `cron` and `rsync` on the host OS is simpler and avoids bundling SSH/cron daemons into application containers.
+* **SQLite (WAL mode) on VM2:** An alternative to `.jsonl` if many writers risk interleaving lines.
+* **Direct Parquet on VM2:** Avoided because Parquet is inefficient for single-request appends; conversion is deferred to VM1.
+* **Direct S3 upload from VM2:** Avoided to keep AWS credentials off the public-facing server and keep network issues away from API health.
+* **Joining on VM2:** Avoided because answers arrive late and out of order, and VM1 holds the versioned history and can re-run the join.
+* **Message queue (Kafka / RabbitMQ / Redis Streams):** Better for high-throughput multi-node clusters, but too much overhead for a 2-VM setup.
+* **Push from VM2 to VM1:** Viable, but a pull from VM1 is preferred so VM2 needs no SSH keys to VM1.
+* **Cron inside containers:** Avoided; host cron is simpler and keeps SSH and cron daemons out of application containers.

@@ -12,7 +12,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Response
 from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 
-from serving.schemas import BatchInferenceRequest, BatchInferenceResponse
+from serving.schemas import BatchInferenceRequest, BatchInferenceResponse, GroundTruthRequest
 
 logger = logging.getLogger("serving")
 
@@ -32,8 +32,8 @@ PREDICTION_COUNTER = Counter(
     ["predicted_class"],
 )
 
-INFERENCE_LOG_PATH = "/app/data/inference/active.jsonl"
-LABELS_LOG_PATH = "/app/data/inference/active_labels.jsonl"
+INFERENCE_LOG_PATH = "/tmp/vm_test/vm2/inference/active.jsonl" # "/app/data/inference/active.jsonl"
+LABELS_LOG_PATH = "/tmp/vm_test/vm2/inference/active_labels.jsonl" # "/app/data/inference/active_labels.jsonl"
 
 
 def log_inference(
@@ -143,20 +143,19 @@ def health_check(response: Response) -> dict[str, Any]:
 
 
 @app.post("/labels", status_code=200)
-def labels(
-    request: GroundTruthRequest, background_tasks: BackgroundTasks
-) -> dict[str, int]:
+def labels(request: GroundTruthRequest, background_tasks: BackgroundTasks) -> dict[str, int]:
     """Receive actual outcomes; stored as-is, joined to predictions later on VM1."""
     now = datetime.now(timezone.utc).isoformat()
     background_tasks.add_task(
         log_inference,
-        [
-            {"request_id": a.request_id, "received_at": now, "labels": a.actual}
-            for a in request.answers
-        ],
+        [{
+            "request_id": request.request_id,
+            "received_at": datetime.now(timezone.utc).isoformat(),
+            "actuals": request.actuals,
+        }],
         LABELS_LOG_PATH,
     )
-    return {"accepted": len(request.answers)}
+    return {"accepted": len(request.actuals)}
 
 
 @app.post("/classify", response_model=BatchInferenceResponse)
@@ -187,17 +186,14 @@ def classify(
     # Log after the response is sent
     background_tasks.add_task(
         log_inference,
-        [
-            {
-                "request_id": "CODE",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "model_name": model_name_and_alias()[0],
-                "model_version": app.state.model_version,
-                "batch": instance.model_dump(mode="json"),
-                "prediction": label,
-            }
-            for instance, label in zip(request.instances, labels)
-        ],
+        [{
+            "request_id": request.request_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "model_name": model_name_and_alias()[0],
+            "model_version": app.state.model_version,
+            "mode": request.mode,
+            "instances": [i.model_dump(mode="json") for i in request.instances],
+            "predictions": labels,
+        }],
     )
-
     return BatchInferenceResponse(classifications=labels)
