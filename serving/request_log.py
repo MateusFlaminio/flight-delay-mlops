@@ -41,6 +41,9 @@ def log_batch(
     predictions: list[str],
 ) -> None:
     """Append one line per flight. Never raises: a logging problem must not break serving."""
+    if not records:
+        return
+
     try:
         lines = [
             json.dumps(
@@ -52,9 +55,12 @@ def log_batch(
                     "model_version": model_version,
                     **record,
                     "prediction": prediction,
-                }
+                },
+                default=str,  # fallback: unknown types are logged as strings
             )
-            for index, (record, prediction) in enumerate(zip(records, predictions))
+            for index, (record, prediction) in enumerate(
+                zip(records, predictions, strict=True)
+            )
         ]
         directory = log_dir()
         path = directory / f"requests-{received_at:%Y-%m-%d}.jsonl"

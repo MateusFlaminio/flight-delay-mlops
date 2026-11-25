@@ -9,7 +9,8 @@ set -eu
 # The mounted checkout is owned by another uid; without this git refuses to work
 git config --global --add safe.directory /workspace
 
-dvc pull --run-cache
+# --allow-missing: outputs not yet in the remote are left for repro to build
+dvc pull --run-cache --allow-missing
 dvc repro
 dvc status
 

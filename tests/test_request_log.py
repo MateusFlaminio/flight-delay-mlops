@@ -50,6 +50,25 @@ def test_appends_across_calls_and_creates_directory(tmp_path, monkeypatch) -> No
     assert len(path.read_text().splitlines()) == 4
 
 
+def test_empty_batch_writes_nothing(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(tmp_path))
+
+    write(records=[], predictions=[])
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_length_mismatch_is_logged_and_writes_nothing(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(tmp_path))
+
+    write(predictions=["on_time"])  # two records; must not raise
+
+    assert list(tmp_path.iterdir()) == []
+    assert "Could not write request log" in caplog.text
+
+
 def test_never_raises_on_write_failure(tmp_path, monkeypatch) -> None:
     blocker = tmp_path / "file"
     blocker.write_text("")
