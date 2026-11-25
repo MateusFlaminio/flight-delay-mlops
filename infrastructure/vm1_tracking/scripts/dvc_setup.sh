@@ -3,7 +3,7 @@
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 # One-time VM1 setup: links VM1 -> VM2 over SSH and installs the cron jobs.
 # Assumes staging/, logs/, scripts/ingest.sh and the Docker setup already exist.
-# Usage: bash dvc_setup.sh <vm2_user> <vm2_ip>
+# Usage: bash dvc_setup.sh admin <vm2_ip> /home/admin/flight-delay-mlops/serving/data/inference/ready
 # Safe to re-run (idempotent).
 set -euo pipefail
 

@@ -23,7 +23,7 @@ services:
     networks:
       - mlops_network
     volumes:
-      - /var/data/inference:/app/data/inference
+      - /home/admin/flight-delay-mlops/serving/data/inference:/app/data/inference
 
 
   prometheus:

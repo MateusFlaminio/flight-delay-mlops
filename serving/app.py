@@ -32,8 +32,8 @@ PREDICTION_COUNTER = Counter(
     ["predicted_class"],
 )
 
-INFERENCE_LOG_PATH = "/tmp/vm_test/vm2/inference/active.jsonl" # "/app/data/inference/active.jsonl"
-LABELS_LOG_PATH = "/tmp/vm_test/vm2/inference/active_labels.jsonl" # "/app/data/inference/active_labels.jsonl"
+INFERENCE_LOG_PATH = "/app/data/inference/active.jsonl"
+LABELS_LOG_PATH = "/app/data/inference/active_labels.jsonl"
 
 
 def log_inference(
@@ -43,7 +43,7 @@ def log_inference(
     try:
         payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
         # Open, append, close on every call so the VM2 cron rotation works.
-        fd = os.open(INFERENCE_LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
             os.write(fd, payload.encode())
         finally:

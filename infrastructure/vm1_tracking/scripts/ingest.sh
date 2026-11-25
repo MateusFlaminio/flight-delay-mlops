@@ -3,12 +3,12 @@
 # Joins predictions with labels, then versions/pushes only the fully joined data.
 set -eu
 
-cd /app
-git config --global --add safe.directory /app
+cd /flight-delay-mlops
+git config --global --add safe.directory /flight-delay-mlops
 mkdir -p staging data/joined data/pending
 
 # 1. Join (unmatched rows stay in data/pending, nothing is sent for them)
-python scripts/join_and_stage.py
+python infrastructure/vm1_tracking/scripts/join_and_stage.py
 
 # 2. Nothing joined yet at all -> nothing to version
 [ -n "$(ls -A data/joined 2>/dev/null)" ] || { echo "No joined data yet."; exit 0; }
