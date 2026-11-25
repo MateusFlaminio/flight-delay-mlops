@@ -1,5 +1,7 @@
 """API related tests."""
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -8,6 +10,20 @@ from serving.app import app
 from serving.schemas import BatchInferenceRequest
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def request_log_dir(tmp_path, monkeypatch):
+    """Keep request logs out of the repo; tests read them from here."""
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(tmp_path))
+    return tmp_path
+
+
+def read_logged_lines(directory) -> list[dict]:
+    lines = []
+    for path in sorted(directory.glob("requests-*.jsonl")):
+        lines += [json.loads(line) for line in path.read_text().splitlines()]
+    return lines
 
 
 def test_health_check_with_model_is_healthy() -> None:
@@ -146,3 +162,37 @@ def test_classify_unexpected_model_output_returns_500() -> None:
     response = post_classify(FakeModel([42]), {"instances": [valid_flight_record()]})
 
     assert response.status_code == 500
+
+
+def test_classify_logs_one_line_per_flight(request_log_dir) -> None:
+    payload = {"instances": [valid_flight_record() for _ in range(2)]}
+
+    response = post_classify(FakeModel([3, 1]), payload)
+
+    lines = read_logged_lines(request_log_dir)
+    assert response.status_code == 200
+    assert [line["prediction"] for line in lines] == ["severe_delay", "on_time"]
+    assert [line["row_index"] for line in lines] == [0, 1]
+    assert {line["request_id"] for line in lines} == {response.headers["X-Request-ID"]}
+    assert lines[0]["ORIGIN"] == "JFK"
+
+
+def test_classify_still_answers_when_logging_fails(
+    request_log_dir, monkeypatch
+) -> None:
+    # A file where the log directory should be makes every write fail
+    blocker = request_log_dir / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(blocker))
+
+    response = post_classify(FakeModel([1]), {"instances": [valid_flight_record()]})
+
+    assert response.status_code == 200
+    assert response.json() == {"classifications": ["on_time"]}
+
+
+@pytest.mark.parametrize("model", [None, FakeModel([42])])
+def test_failed_classify_writes_no_log(request_log_dir, model) -> None:
+    post_classify(model, {"instances": [valid_flight_record()]})
+
+    assert read_logged_lines(request_log_dir) == []

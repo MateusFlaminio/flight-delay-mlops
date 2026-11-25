@@ -1,6 +1,8 @@
 import logging
 import os
+import uuid
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import mlflow
@@ -9,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Response
 from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from serving import request_log
 from serving.schemas import BatchInferenceRequest, BatchInferenceResponse
 
 logger = logging.getLogger("serving")
@@ -121,7 +124,9 @@ def health_check(response: Response) -> dict[str, Any]:
 
 
 @app.post("/classify", response_model=BatchInferenceResponse)
-def classify(request: BatchInferenceRequest) -> BatchInferenceResponse:
+def classify(
+    request: BatchInferenceRequest, response: Response
+) -> BatchInferenceResponse:
     """Classify a batch of flights; output order matches input order."""
     if not request.instances:
         return BatchInferenceResponse(classifications=[])
@@ -130,7 +135,8 @@ def classify(request: BatchInferenceRequest) -> BatchInferenceResponse:
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
 
-    frame = pd.DataFrame([record.model_dump() for record in request.instances])
+    records = [record.model_dump() for record in request.instances]
+    frame = pd.DataFrame(records)
     try:
         predictions = model.predict(frame)
         labels = [to_label(p) for p in predictions]
@@ -142,5 +148,17 @@ def classify(request: BatchInferenceRequest) -> BatchInferenceResponse:
     except Exception as exc:
         logger.exception("Inference failed")
         raise HTTPException(status_code=500, detail="Inference failed") from exc
+
+    # Keep what we served so the delayed labels can be joined to it later
+    request_id = str(uuid.uuid4())
+    request_log.log_batch(
+        request_id=request_id,
+        received_at=datetime.now(UTC),
+        model_uri=model_uri(),
+        model_version=getattr(app.state, "model_version", None),
+        records=records,
+        predictions=labels,
+    )
+    response.headers["X-Request-ID"] = request_id
 
     return BatchInferenceResponse(classifications=labels)
