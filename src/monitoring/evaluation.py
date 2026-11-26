@@ -187,7 +187,7 @@ def join_predictions_with_ground_truth(
         truth[[*JOIN_KEYS, "y_true"]], on=JOIN_KEYS, how="inner", validate="one_to_one"
     ).rename(columns={"prediction": "y_pred"})
     joined["round_id"] = round_id
-    joined["model_version"] = joined["model_version"].astype(str).fillna("unknown")
+    joined["model_version"] = joined["model_version"].fillna("unknown").astype(str)
 
     return joined[
         [
