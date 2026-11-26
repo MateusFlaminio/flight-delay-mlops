@@ -29,8 +29,10 @@ MLFLOW_TRACKING_URI decides where the runs go.
 """
 
 import argparse
+import json
 import math
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import mlflow
@@ -113,6 +115,34 @@ def log_round_metrics(metrics: dict, round_id: str, model_version: str) -> str:
         return run.info.run_id
 
 
+def write_round_metrics(
+    path: str,
+    round_id: str,
+    label_coverage: float,
+    metrics_by_version: dict[str, dict],
+    run_ids: dict[str, str],
+) -> None:
+    """
+    Round metrics as JSON for consumers outside MLflow (Prometheus exporter, alerts)
+    """
+
+    def safe(v):  # Nan if JSON is not valid
+        return None if isinstance(v, float) and math.isnan(v) else v
+
+    payload = {
+        "round_id": str(round_id),
+        "evaluated_at": datetime.now(UTC).isoformat(),
+        "label_coverage": safe(label_coverage),
+        "models": {
+            version: {"run_id": run_ids[version], **{k: safe(v) for k, v in m.items()}}
+            for version, m in metrics_by_version.items()
+        },
+    }
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, allow_nan=False))
+
+
 def load_request_logs(log_dir: str) -> pd.DataFrame:
     """
     All requests-*.jsonl files written by the API (one row per classified flight)
@@ -130,19 +160,23 @@ def load_request_logs(log_dir: str) -> pd.DataFrame:
 
 def _with_normalized_keys(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Same flight -> same key values, whatever format each source used
+    Same flight -> same key values, whatever format each source used.
+    Rows with a missing or invalid key are dropped: they can't be matched reliably.
     """
     missing = [col for col in JOIN_KEYS if col not in df.columns]
     if missing:
         raise ValueError(f"Missing columns for join: {missing}")
     out = df.copy()
-    # "2026-01-05" (API) and "1/5/2026 12:00:00 AM" (raw BTS) must match !!!!
-    out["FL_DATE"] = parse_flight_dates(out["FL_DATE"]).dt.normalize().to_numpy()
+    # "2026-01-05" (API) and "1/5/2026 12:00:00 AM" (raw BTS) must match; invalid -> NaT
+    out["FL_DATE"] = parse_flight_dates(out["FL_DATE"], errors="coerce").to_numpy()
     for col in ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST"]:
-        out[col] = (
-            out[col].astype(str).str.strip().str.upper()
-        )  # "AA" and "aa" must match
-    out["CRS_DEP_TIME"] = pd.to_numeric(out["CRS_DEP_TIME"]).astype(int)
+        # "string" dtype keeps missing as <NA> instead of turning it into "NAN"
+        text = out[col].astype("string").str.strip().str.upper()
+        out[col] = text.mask(text == "")  # empty string counts as missing
+    out["CRS_DEP_TIME"] = pd.to_numeric(out["CRS_DEP_TIME"], errors="coerce")
+
+    out = out.dropna(subset=JOIN_KEYS)  # drop BEFORE the int cast
+    out["CRS_DEP_TIME"] = out["CRS_DEP_TIME"].astype(int)
     return out
 
 
@@ -188,18 +222,17 @@ def join_predictions_with_ground_truth(
     ).rename(columns={"prediction": "y_pred"})
     joined["round_id"] = round_id
     joined["model_version"] = joined["model_version"].fillna("unknown").astype(str)
-
-    return joined[
-        [
-            "round_id",
-            "model_version",
-            *JOIN_KEYS,
-            "request_id",
-            "row_index",
-            "y_true",
-            "y_pred",
-        ]
+    core = [
+        "round_id",
+        "model_version",
+        *JOIN_KEYS,
+        "request_id",
+        "row_index",
+        "y_true",
+        "y_pred",
     ]
+    extra = [c for c in joined.columns if c not in core]
+    return joined[core + extra]
 
 
 def evaluate_round(
@@ -207,9 +240,15 @@ def evaluate_round(
     ground_truth: pd.DataFrame,
     round_id,
     label_column: str = TARGET_COLUMN,
+    *,
+    metrics_path: Path
+    | None = None,  # this is to either write the metrics to a JSON file for external consumers or not
+    joined_path: Path
+    | None = None,  # this is to either write the joined predictions and ground truth to a parquet file for external consumers or not
 ) -> dict[str, str]:
     """
-    Join, score and log one round. One MLflow run per model version that served predictions in this round
+    Join, score and log one round. One MLflow run per model version that served predictions.
+    Optionally writes the metrics as JSON (metrics_path) and the joined rows as Parquet (joined_path).
     Return a dict of {model_version: run_id}
     """
     joined = join_predictions_with_ground_truth(
@@ -218,15 +257,31 @@ def evaluate_round(
     if joined.empty:
         raise ValueError(f"No logged prediction matched a label in round {round_id}")
 
+    # if we have a joined_path, we write the joined predictions and ground truth to a CSV file for external consumers
+    if joined_path is not None:
+        Path(joined_path).parent.mkdir(parents=True, exist_ok=True)
+        joined.to_parquet(joined_path, index=False)
+
     # share of released labels we could score; a low value means the join is broken
     label_coverage = len(joined) / len(ground_truth)
 
-    run_ids = {}
+    # metrics_by_version: model_version -> metrics dictionary
+    # useful to have this dictionary to write the metrics to a JSON file for external consumers
+    run_ids, metrics_by_version = {}, {}
 
     for version, rows in joined.groupby("model_version"):
         metrics = compute_round_metrics(rows["y_true"], rows["y_pred"])
         metrics["label_coverage"] = label_coverage
+        metrics_by_version[version] = metrics
         run_ids[version] = log_round_metrics(metrics, round_id, version)
+
+    # if metrics_path is provided, we write the metrics to a JSON file for external consumers
+    # different from joined_path, which is the joined predictions and ground truth,
+    # this is only for the metrics, which is a summary of the performance of the model for this round
+    if metrics_path is not None:
+        write_round_metrics(
+            metrics_path, round_id, label_coverage, metrics_by_version, run_ids
+        )
     return run_ids
 
 
@@ -248,6 +303,17 @@ def main() -> None:
         help="Directory with the API's request logs (requests-*.jsonl)",
     )
     parser.add_argument("--label-column", default=TARGET_COLUMN)
+
+    # writting the metrics and joined predictions
+    parser.add_argument(
+        "--output-metrics", type=Path, help="Write the round's metrics as JSON"
+    )
+    parser.add_argument(
+        "--output-joined",
+        type=Path,
+        help="Write the joined predictions+labels as Parquet",
+    )
+
     args = parser.parse_args()
 
     read = pd.read_parquet if args.labels.suffix == ".parquet" else pd.read_csv
@@ -256,6 +322,8 @@ def main() -> None:
         read(args.labels),
         args.round_id,
         args.label_column,
+        metrics_path=args.output_metrics,
+        joined_path=args.output_joined,  # paths to write the metrics and joined predictions to, if provided
     )
 
     for version, run_id in run_ids.items():
