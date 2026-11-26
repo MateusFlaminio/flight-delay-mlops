@@ -2,6 +2,7 @@
 Test for historic metric calculation (src/monitoring/evaluation.py)
 """
 
+import json
 import math
 
 import mlflow
@@ -129,6 +130,20 @@ def test_join_normalizes_dates_and_label_codes():
     assert set(joined.round_id) == {1}
 
 
+def test_join_drops_rows_with_missing_or_invalid_keys():
+    preds = pd.DataFrame([logged(ON, carrier="AA"), logged(ON, carrier="DL", dep=None)])
+    truth = pd.DataFrame(
+        [
+            flight(carrier="AA", ARR_DELAY_CLASS=1),
+            flight(carrier="DL", dep=None, ARR_DELAY_CLASS=1),  # NaN dep time
+            flight(carrier=None, ARR_DELAY_CLASS=1),  # missing carrier, not "NONE"
+            flight(carrier="UA", date="not a date", ARR_DELAY_CLASS=1),  # bad date
+        ]
+    )
+    joined = join_predictions_with_ground_truth(preds, truth, 1)
+    assert joined.OP_UNIQUE_CARRIER.tolist() == ["AA"]
+
+
 def test_join_keeps_latest_prediction_for_repeated_flight():
     preds = pd.DataFrame(
         [
@@ -161,3 +176,33 @@ def test_evaluate_round_logs_one_run_per_model_version(local_mlflow):
     run = mlflow.get_run(run_ids["3"])
     assert run.data.tags["round_id"] == "2"
     assert run.data.metrics["label_coverage"] == pytest.approx(2 / 3)
+
+
+def test_evaluate_round_writes_metrics_json(local_mlflow, tmp_path):
+    preds = pd.DataFrame([logged(ON, carrier="AA", model_version=3)])
+    truth = pd.DataFrame([flight(carrier="AA", ARR_DELAY_CLASS=1)])
+    out = tmp_path / "out" / "metrics.json"
+    run_ids = evaluate_round(preds, truth, round_id="2", metrics_path=out)
+
+    data = json.loads(out.read_text())  # also proves it's strict JSON (no NaN)
+    assert data["round_id"] == "2"
+    assert data["models"]["3"]["run_id"] == run_ids["3"]
+    assert data["models"]["3"]["f1_severe_delay"] is None  # absent class -> null
+
+
+def test_evaluate_round_writes_joined_parquet_with_features(local_mlflow, tmp_path):
+    preds = pd.DataFrame([logged(ON, DISTANCE=2475)])
+    truth = pd.DataFrame([flight(ARR_DELAY_CLASS=1)])
+    out = tmp_path / "joined.parquet"
+    evaluate_round(preds, truth, round_id="2", joined_path=out)
+
+    df = pd.read_parquet(out)
+    assert {"y_true", "y_pred", "DISTANCE"} <= set(df.columns)
+
+
+def test_missing_model_version_becomes_unknown():
+    preds = pd.DataFrame([logged(ON, model_version=None)])
+    truth = pd.DataFrame([flight(ARR_DELAY_CLASS=1)])
+    assert join_predictions_with_ground_truth(
+        preds, truth, 1
+    ).model_version.tolist() == ["unknown"]
