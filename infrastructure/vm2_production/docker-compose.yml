@@ -7,7 +7,7 @@ services:
     container_name: flight-delay-api
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "8080:8000"
     environment:
       - API_HOST=0.0.0.0
       - API_PORT=8000
