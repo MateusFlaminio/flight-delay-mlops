@@ -17,6 +17,7 @@ services:
       - REQUEST_LOG_DIR=/data/request_logs
     volumes:
       - request_logs:/data/request_logs
+      - inference_data:/data/inference
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
@@ -25,9 +26,6 @@ services:
       start_period: 15s
     networks:
       - mlops_network
-    volumes:
-      - /home/admin/flight-delay-mlops/serving/data/inference:/app/data/inference
-
 
   prometheus:
     image: prom/prometheus:latest
