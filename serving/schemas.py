@@ -46,6 +46,8 @@ class BatchInferenceRequest(BaseModel):
 
 class BatchInferenceResponse(BaseModel):
     classifications: list[Literal["on_time", "moderate_delay", "severe_delay"]]
+
+
 class GroundTruthRequest(BaseModel):
     request_id: str
     actuals: list[Literal["on_time", "moderate_delay", "severe_delay"]]

@@ -1,10 +1,8 @@
 import json
 import logging
 import os
-import time
-import uuid
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import mlflow
@@ -14,7 +12,11 @@ from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from serving import request_log
-from serving.schemas import BatchInferenceRequest, BatchInferenceResponse, GroundTruthRequest
+from serving.schemas import (
+    BatchInferenceRequest,
+    BatchInferenceResponse,
+    GroundTruthRequest,
+)
 
 logger = logging.getLogger("serving")
 
@@ -145,16 +147,19 @@ def health_check(response: Response) -> dict[str, Any]:
 
 
 @app.post("/labels", status_code=200)
-def labels(request: GroundTruthRequest, background_tasks: BackgroundTasks) -> dict[str, int]:
+def labels(
+    request: GroundTruthRequest, background_tasks: BackgroundTasks
+) -> dict[str, int]:
     """Receive actual outcomes; stored as-is, joined to predictions later on VM1."""
-    now = datetime.now(timezone.utc).isoformat()
     background_tasks.add_task(
         log_inference,
-        [{
-            "request_id": request.request_id,
-            "received_at": datetime.now(timezone.utc).isoformat(),
-            "actuals": request.actuals,
-        }],
+        [
+            {
+                "request_id": request.request_id,
+                "received_at": datetime.now(UTC).isoformat(),
+                "actuals": request.actuals,
+            }
+        ],
         LABELS_LOG_PATH,
     )
     return {"accepted": len(request.actuals)}
@@ -189,15 +194,17 @@ def classify(
     # Log after the response is sent
     background_tasks.add_task(
         log_inference,
-        [{
-            "request_id": request.request_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "model_name": model_name_and_alias()[0],
-            "model_version": app.state.model_version,
-            "mode": request.mode,
-            "instances": [i.model_dump(mode="json") for i in request.instances],
-            "predictions": labels,
-        }],
+        [
+            {
+                "request_id": request.request_id,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "model_name": model_name_and_alias()[0],
+                "model_version": app.state.model_version,
+                "mode": request.mode,
+                "instances": [i.model_dump(mode="json") for i in request.instances],
+                "predictions": labels,
+            }
+        ],
     )
 
     # Keep what we served so the delayed labels can be joined to it later

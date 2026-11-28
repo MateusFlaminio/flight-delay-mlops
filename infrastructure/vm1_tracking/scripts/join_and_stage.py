@@ -10,10 +10,11 @@ training data.
 
 Safe to re-run: requests already present in data/joined/ are never written twice.
 """
+
 import glob
 import json
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -65,7 +66,9 @@ def main():
     os.makedirs(PENDING_DIR, exist_ok=True)
 
     preds = combine([load(PRED_PENDING), read_jsonl(pred_files)])
-    labels = combine([load(LABEL_PENDING), read_jsonl(label_files)], sort_col="received_at")
+    labels = combine(
+        [load(LABEL_PENDING), read_jsonl(label_files)], sort_col="received_at"
+    )
 
     # Idempotency: ignore anything already written to data/joined/ by an earlier run.
     done = set()
@@ -94,15 +97,17 @@ def main():
         joined, bad = merged[~mismatch], merged[mismatch]
 
     # 1) write the joined batch, 2) update pending, 3) delete staging files
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
     if not joined.empty:
         tmp = f"{JOINED_DIR}/joined_{stamp}.parquet.tmp"
         joined.to_parquet(tmp, index=False)
         os.replace(tmp, f"{JOINED_DIR}/joined_{stamp}.parquet")
     if not bad.empty:
         bad.to_parquet(f"{PENDING_DIR}/mismatched_{stamp}.parquet", index=False)
-        print(f"WARNING: {len(bad)} request(s) had different prediction/answer counts; "
-              f"quarantined in {PENDING_DIR}/mismatched_{stamp}.parquet")
+        print(
+            f"WARNING: {len(bad)} request(s) had different prediction/answer counts; "
+            f"quarantined in {PENDING_DIR}/mismatched_{stamp}.parquet"
+        )
 
     matched = set(merged["request_id"]) if not merged.empty else set()
     save_or_remove(preds[~preds["request_id"].isin(matched)], PRED_PENDING)
