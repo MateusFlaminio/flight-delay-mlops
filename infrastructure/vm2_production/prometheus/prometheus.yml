@@ -9,7 +9,7 @@ scrape_configs:
       - targets: ['localhost:9090']
 
   # Scrape the FastAPI Inference Service
-  - job_name: 'fastapi_model_serving'
+  - job_name: 'serving-api'
     metrics_path: '/metrics'
     static_configs:
       # We use the Docker service name 'serving-api' to route internally

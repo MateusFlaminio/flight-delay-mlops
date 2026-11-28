@@ -6,7 +6,7 @@ from typing import Any
 import mlflow
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Response
-from prometheus_client import Counter
+from prometheus_client import Counter, Gauge
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from serving.schemas import BatchInferenceRequest, BatchInferenceResponse
@@ -28,6 +28,13 @@ PREDICTION_COUNTER = Counter(
     "Total number of predictions made by the model",
     ["predicted_class"],
 )
+
+MODEL_READY = Gauge(
+    "flight_delay_model_ready",
+    "Whether the ML model is loaded and ready for inference (1=ready, 0=not ready)",
+)
+
+MODEL_READY.set(0)
 
 
 def model_name_and_alias() -> tuple[str, str]:
@@ -72,10 +79,15 @@ def load_model() -> tuple[Any, str]:
 async def lifespan(app: FastAPI):
     app.state.model = None
     app.state.model_version = None
+
+    MODEL_READY.set(0)
+
     try:
         app.state.model, app.state.model_version = load_model()
+        MODEL_READY.set(1)
         logger.info("Model loaded")
     except Exception:
+        MODEL_READY.set(0)
         # Keep the service up so /health can report the problem; /classify returns 503.
         logger.exception("Could not load model from MLflow")
     yield
@@ -139,6 +151,10 @@ def classify(request: BatchInferenceRequest) -> BatchInferenceResponse:
         # Increment the counter for each predicted class in the batch
         for label in labels:
             PREDICTION_COUNTER.labels(predicted_class=label).inc()
+            print(f"Incremented counter for predicted class: {label}")
+            print(
+                f"Current counter value for {label}: {PREDICTION_COUNTER.labels(predicted_class=label)._value.get()}"
+            )
     except Exception as exc:
         logger.exception("Inference failed")
         raise HTTPException(status_code=500, detail="Inference failed") from exc
