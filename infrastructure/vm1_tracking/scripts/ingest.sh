@@ -5,7 +5,7 @@ set -eu
 
 cd /flight-delay-mlops
 git config --global --add safe.directory /flight-delay-mlops
-mkdir -p staging data/joined data/pending
+mkdir -p staging data/joined data/sandbox data/pending
 
 # 1. Join (unmatched rows stay in data/pending, nothing is sent for them)
 python infrastructure/vm1_tracking/scripts/join_and_stage.py
