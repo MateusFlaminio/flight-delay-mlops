@@ -15,6 +15,7 @@ def write(**overrides) -> None:
         "received_at": WHEN,
         "model_uri": "models:/m@production",
         "model_version": "3",
+        "mode": "live",
         "records": [RECORD, RECORD],
         "predictions": ["on_time", "severe_delay"],
     }
@@ -35,6 +36,7 @@ def test_writes_one_line_per_flight_in_daily_file(tmp_path, monkeypatch) -> None
         "received_at": "2024-01-15T08:30:00+00:00",
         "model_uri": "models:/m@production",
         "model_version": "3",
+        "mode": "live",
         **RECORD,
         "prediction": "severe_delay",
     }

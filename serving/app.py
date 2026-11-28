@@ -1,18 +1,24 @@
+import json
 import logging
 import os
-import uuid
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import mlflow
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Response
 from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from serving import request_log
-from serving.schemas import BatchInferenceRequest, BatchInferenceResponse
+from serving.schemas import (
+    BatchInferenceRequest,
+    BatchInferenceResponse,
+    GroundTruthRequest,
+)
 
 logger = logging.getLogger("serving")
 
@@ -29,8 +35,37 @@ DEFAULT_MODEL_ALIAS = "production"
 PREDICTION_COUNTER = Counter(
     "flight_delay_predictions_total",
     "Total number of predictions made by the model",
-    ["predicted_class"],
+    ["predicted_class", "mode"],
 )
+
+DEFAULT_INFERENCE_LOG_DIR = "/app/data/inference"
+_log_lock = threading.Lock()
+
+
+def _inference_log_path(filename: str) -> Path:
+    return Path(os.getenv("INFERENCE_LOG_DIR") or DEFAULT_INFERENCE_LOG_DIR) / filename
+
+
+def log_inference(
+    records: list[dict[str, Any]],
+    filename: str = "active.jsonl",
+    *,
+    raise_on_error: bool = False,
+) -> None:
+    """Append JSON lines (open/append/close per call for VM2 cron rotation)."""
+    try:
+        path = _inference_log_path(filename)
+        payload = "".join(
+            json.dumps(r, separators=(",", ":"), default=str) + "\n" for r in records
+        )
+        with _log_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(payload)
+    except Exception:
+        logger.exception("Failed to write %s", filename)
+        if raise_on_error:
+            raise
 
 
 def model_name_and_alias() -> tuple[str, str]:
@@ -123,11 +158,37 @@ def health_check(response: Response) -> dict[str, Any]:
     }
 
 
+@app.post("/labels", status_code=200)
+def receive_labels(request: GroundTruthRequest) -> dict[str, Any]:
+    """Persist ground-truth labels and post-flight outcomes; raise 500 on write failure so leaderboard retries."""
+    try:
+        log_inference(
+            [
+                {
+                    "request_id": request.request_id,
+                    "mode": request.mode,
+                    "received_at": datetime.now(UTC).isoformat(),
+                    "labels": request.labels,
+                    "outcomes": request.outcomes,
+                }
+            ],
+            filename="active_labels.jsonl",
+            raise_on_error=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Failed to persist labels") from exc
+
+    return {"status": "received", "accepted": len(request.labels)}
+
+
 @app.post("/classify", response_model=BatchInferenceResponse)
 def classify(
-    request: BatchInferenceRequest, response: Response
+    request: BatchInferenceRequest,
+    response: Response,
+    background_tasks: BackgroundTasks,
 ) -> BatchInferenceResponse:
     """Classify a batch of flights; output order matches input order."""
+    response.headers["X-Request-ID"] = request.request_id
     if not request.instances:
         return BatchInferenceResponse(classifications=[])
 
@@ -139,26 +200,38 @@ def classify(
     frame = pd.DataFrame(records)
     try:
         predictions = model.predict(frame)
-        labels = [to_label(p) for p in predictions]
+        predicted_labels = [to_label(p) for p in predictions]
 
-        # PROMETHEUS METRIC UPDATE
-        # Increment the counter for each predicted class in the batch
-        for label in labels:
-            PREDICTION_COUNTER.labels(predicted_class=label).inc()
+        for label in predicted_labels:
+            PREDICTION_COUNTER.labels(predicted_class=label, mode=request.mode).inc()
     except Exception as exc:
         logger.exception("Inference failed")
         raise HTTPException(status_code=500, detail="Inference failed") from exc
 
-    # Keep what we served so the delayed labels can be joined to it later
-    request_id = str(uuid.uuid4())
+    now = datetime.now(UTC)
+    background_tasks.add_task(
+        log_inference,
+        [
+            {
+                "request_id": request.request_id,
+                "timestamp": now.isoformat(),
+                "model_name": model_name_and_alias()[0],
+                "model_version": getattr(app.state, "model_version", None),
+                "mode": request.mode,
+                "instances": [i.model_dump(mode="json") for i in request.instances],
+                "predictions": predicted_labels,
+            }
+        ],
+    )
+
     request_log.log_batch(
-        request_id=request_id,
-        received_at=datetime.now(UTC),
+        request_id=request.request_id,
+        received_at=now,
         model_uri=model_uri(),
         model_version=getattr(app.state, "model_version", None),
+        mode=request.mode,
         records=records,
-        predictions=labels,
+        predictions=predicted_labels,
     )
-    response.headers["X-Request-ID"] = request_id
 
-    return BatchInferenceResponse(classifications=labels)
+    return BatchInferenceResponse(classifications=predicted_labels)

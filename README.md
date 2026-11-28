@@ -119,6 +119,8 @@ cd infrastructure/vm1_tracking
 cp .env.example .env
 # Edit .env and set a strong POSTGRES_PASSWORD.
 docker compose up -d --build
+# To start-up the dvc worker do
+docker compose --profile jobs build dvc-worker
 ```
 
 The `POSTGRES_DB` value must be the same database name used by both services. Check the deployment with:
