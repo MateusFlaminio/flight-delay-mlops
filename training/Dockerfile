@@ -13,9 +13,11 @@ WORKDIR /opt/train
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --group dvc
 
-# The container runs as the runner's uid, which has no home directory
+# The container runs as the runner's uid, which has no /etc/passwd entry or home directory
 ENV PATH="/opt/train/.venv/bin:$PATH" \
-    HOME=/tmp
+    HOME=/tmp \
+    USER=runner \
+    LOGNAME=runner
 
 # The repo checkout (code, .dvc/, dvc.yaml) is mounted here at runtime
 WORKDIR /workspace
