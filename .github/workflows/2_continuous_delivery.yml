@@ -38,18 +38,7 @@ jobs:
         run: |
           repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          version: "latest"
-
-      - name: Set up Python
-        run: uv python install 3.14
-
-      - name: Install dependencies
-        run: uv sync --frozen
+          echo "TRAINING_IMAGE=${REGISTRY}/${repository}/training" >> "$GITHUB_ENV"
 
       - name: Log in to Container Registry
         uses: docker/login-action@v3
@@ -57,26 +46,31 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      
-      - name: Pull dataset with DVC
+
+      - name: Pull training image
+        run: docker pull "${TRAINING_IMAGE}:${{ github.event.workflow_run.head_sha || github.sha }}"
+
+      - name: Train Model in container and Mark as Staging
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.DVC_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_SECRET_ACCESS_KEY }}
-        run: |
-          uv run dvc pull --run-cache
-          uv run dvc repro
-          uv run dvc status
-
-      - name: Train Model and Mark as Staging
-        env:
           MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
           MLFLOW_EXPERIMENT_NAME: ${{ env.MLFLOW_EXPERIMENT_NAME }}
           MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
         run: |
           echo "Training model and tagging it @staging..."
-          # Using --sample-frac 0.1 for faster CI execution during the checkpoint. 
+          # Using --sample-frac 0.1 for faster CI execution during the checkpoint.
           # Remove it later to train on 100% of the data.
-          uv run python -m src.models.train --sample-frac 0.1 --stage
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --network host \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -e AWS_ACCESS_KEY_ID \
+            -e AWS_SECRET_ACCESS_KEY \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_EXPERIMENT_NAME \
+            -e MLFLOW_MODEL_NAME \
+            "${TRAINING_IMAGE}:${{ github.event.workflow_run.head_sha || github.sha }}" --sample-frac 0.1 --stage
 
       - name: Pull serving image
         run: docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"

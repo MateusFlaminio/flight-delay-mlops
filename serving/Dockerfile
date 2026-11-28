@@ -15,7 +15,10 @@ RUN uv sync --frozen --no-dev
 COPY serving/ ./serving/
 COPY src/ ./src/
 
-ENV PATH="/app/.venv/bin:$PATH"
+# Request logs go here; VM2 mounts a named volume on top (see vm2_production/docker-compose.yml)
+RUN mkdir -p /data/request_logs
+ENV PATH="/app/.venv/bin:$PATH" \
+    REQUEST_LOG_DIR=/data/request_logs
 EXPOSE 8000
 
 CMD ["uvicorn", "serving.app:app", "--host", "0.0.0.0", "--port", "8000"]

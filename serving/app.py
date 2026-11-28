@@ -2,8 +2,9 @@ import json
 import logging
 import os
 import time
+import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Any
 
 import mlflow
@@ -12,6 +13,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Response
 from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from serving import request_log
 from serving.schemas import BatchInferenceRequest, BatchInferenceResponse, GroundTruthRequest
 
 logger = logging.getLogger("serving")
@@ -170,7 +172,8 @@ def classify(
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
 
-    frame = pd.DataFrame([record.model_dump() for record in request.instances])
+    records = [record.model_dump() for record in request.instances]
+    frame = pd.DataFrame(records)
     try:
         predictions = model.predict(frame)
         labels = [to_label(p) for p in predictions]
@@ -196,4 +199,15 @@ def classify(
             "predictions": labels,
         }],
     )
+
+    # Keep what we served so the delayed labels can be joined to it later
+    request_log.log_batch(
+        request_id=request.request_id,
+        received_at=datetime.now(UTC),
+        model_uri=model_uri(),
+        model_version=getattr(app.state, "model_version", None),
+        records=records,
+        predictions=labels,
+    )
+
     return BatchInferenceResponse(classifications=labels)
