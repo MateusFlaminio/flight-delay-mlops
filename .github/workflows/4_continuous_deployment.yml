@@ -69,7 +69,7 @@ jobs:
           echo "Verifying /classify inference..."
           curl -f -X POST http://localhost:8000/classify \
             -H "Content-Type: application/json" \
-                     -d '{"instances": [{
+            -d '{"request_id":"${{ github.run_id }}-${{ github.run_attempt }}-production","mode":"live","instances": [{
            "DAY_OF_WEEK": 1,
            "FL_DATE": "2024-01-15",
            "OP_UNIQUE_CARRIER": "AA",
