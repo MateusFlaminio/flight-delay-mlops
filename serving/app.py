@@ -1,8 +1,10 @@
 import json
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import mlflow
@@ -33,27 +35,37 @@ DEFAULT_MODEL_ALIAS = "production"
 PREDICTION_COUNTER = Counter(
     "flight_delay_predictions_total",
     "Total number of predictions made by the model",
-    ["predicted_class"],
+    ["predicted_class", "mode"],
 )
 
-INFERENCE_LOG_PATH = "/app/data/inference/active.jsonl"
-LABELS_LOG_PATH = "/app/data/inference/active_labels.jsonl"
+DEFAULT_INFERENCE_LOG_DIR = "/app/data/inference"
+_log_lock = threading.Lock()
+
+
+def _inference_log_path(filename: str) -> Path:
+    return Path(os.getenv("INFERENCE_LOG_DIR") or DEFAULT_INFERENCE_LOG_DIR) / filename
 
 
 def log_inference(
-    records: list[dict[str, Any]], path: str = INFERENCE_LOG_PATH
+    records: list[dict[str, Any]],
+    filename: str = "active.jsonl",
+    *,
+    raise_on_error: bool = False,
 ) -> None:
-    """Append one JSON line per prediction. Never raises, so logging can't break the API."""
+    """Append JSON lines (open/append/close per call for VM2 cron rotation)."""
     try:
-        payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
-        # Open, append, close on every call so the VM2 cron rotation works.
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            os.write(fd, payload.encode())
-        finally:
-            os.close(fd)
+        path = _inference_log_path(filename)
+        payload = "".join(
+            json.dumps(r, separators=(",", ":"), default=str) + "\n" for r in records
+        )
+        with _log_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(payload)
     except Exception:
-        logger.exception("Failed to write inference log")
+        logger.exception("Failed to write %s", filename)
+        if raise_on_error:
+            raise
 
 
 def model_name_and_alias() -> tuple[str, str]:
@@ -147,29 +159,36 @@ def health_check(response: Response) -> dict[str, Any]:
 
 
 @app.post("/labels", status_code=200)
-def labels(
-    request: GroundTruthRequest, background_tasks: BackgroundTasks
-) -> dict[str, int]:
-    """Receive actual outcomes; stored as-is, joined to predictions later on VM1."""
-    background_tasks.add_task(
-        log_inference,
-        [
-            {
-                "request_id": request.request_id,
-                "received_at": datetime.now(UTC).isoformat(),
-                "actuals": request.actuals,
-            }
-        ],
-        LABELS_LOG_PATH,
-    )
-    return {"accepted": len(request.actuals)}
+def receive_labels(request: GroundTruthRequest) -> dict[str, Any]:
+    """Persist ground-truth labels and post-flight outcomes; raise 500 on write failure so leaderboard retries."""
+    try:
+        log_inference(
+            [
+                {
+                    "request_id": request.request_id,
+                    "mode": request.mode,
+                    "received_at": datetime.now(UTC).isoformat(),
+                    "labels": request.labels,
+                    "outcomes": request.outcomes,
+                }
+            ],
+            filename="active_labels.jsonl",
+            raise_on_error=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Failed to persist labels") from exc
+
+    return {"status": "received", "accepted": len(request.labels)}
 
 
 @app.post("/classify", response_model=BatchInferenceResponse)
 def classify(
-    request: BatchInferenceRequest, background_tasks: BackgroundTasks
+    request: BatchInferenceRequest,
+    response: Response,
+    background_tasks: BackgroundTasks,
 ) -> BatchInferenceResponse:
     """Classify a batch of flights; output order matches input order."""
+    response.headers["X-Request-ID"] = request.request_id
     if not request.instances:
         return BatchInferenceResponse(classifications=[])
 
@@ -181,40 +200,38 @@ def classify(
     frame = pd.DataFrame(records)
     try:
         predictions = model.predict(frame)
-        labels = [to_label(p) for p in predictions]
+        predicted_labels = [to_label(p) for p in predictions]
 
-        # PROMETHEUS METRIC UPDATE
-        # Increment the counter for each predicted class in the batch
-        for label in labels:
-            PREDICTION_COUNTER.labels(predicted_class=label).inc()
+        for label in predicted_labels:
+            PREDICTION_COUNTER.labels(predicted_class=label, mode=request.mode).inc()
     except Exception as exc:
         logger.exception("Inference failed")
         raise HTTPException(status_code=500, detail="Inference failed") from exc
 
-    # Log after the response is sent
+    now = datetime.now(UTC)
     background_tasks.add_task(
         log_inference,
         [
             {
                 "request_id": request.request_id,
-                "timestamp": datetime.now(UTC).isoformat(),
+                "timestamp": now.isoformat(),
                 "model_name": model_name_and_alias()[0],
-                "model_version": app.state.model_version,
+                "model_version": getattr(app.state, "model_version", None),
                 "mode": request.mode,
                 "instances": [i.model_dump(mode="json") for i in request.instances],
-                "predictions": labels,
+                "predictions": predicted_labels,
             }
         ],
     )
 
-    # Keep what we served so the delayed labels can be joined to it later
     request_log.log_batch(
         request_id=request.request_id,
-        received_at=datetime.now(UTC),
+        received_at=now,
         model_uri=model_uri(),
         model_version=getattr(app.state, "model_version", None),
+        mode=request.mode,
         records=records,
-        predictions=labels,
+        predictions=predicted_labels,
     )
 
-    return BatchInferenceResponse(classifications=labels)
+    return BatchInferenceResponse(classifications=predicted_labels)

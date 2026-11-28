@@ -9,6 +9,7 @@ Each line has:
     received_at    UTC ISO-8601 time the batch was served
     model_uri      e.g. models:/flight_delay_model@production
     model_version  MLflow version behind that alias (null if unknown)
+    mode           "live" or "sandbox"
     <the 10 input fields of FlightRecord>
     prediction     on_time | moderate_delay | severe_delay
 """
@@ -19,7 +20,7 @@ import os
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger("serving")
 
@@ -37,6 +38,7 @@ def log_batch(
     received_at: datetime,
     model_uri: str,
     model_version: str | None,
+    mode: Literal["live", "sandbox"],
     records: list[dict[str, Any]],
     predictions: list[str],
 ) -> None:
@@ -53,6 +55,7 @@ def log_batch(
                     "received_at": received_at.isoformat(),
                     "model_uri": model_uri,
                     "model_version": model_version,
+                    "mode": mode,
                     **record,
                     "prediction": prediction,
                 },
