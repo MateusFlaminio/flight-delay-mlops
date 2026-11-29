@@ -2,7 +2,7 @@
 
 **Focus:** Detecting silent failures (drift and subgroup degradation) and starting the push for a high-performing model. 
 
-## Ulisses: Data & Feature Engineering Lead (Drift Stats & Advanced Features)
+## Ulisses: Data & Feature Engineering Lead (Advanced Features)
 
 * **Temporal Feature Engineering:** Instead of just looking at flights independently, build features based on the relationship between them. (e.g., "Number of delayed flights at ORIGIN in the last 2 hours," "Average delay of OP_UNIQUE_CARRIER in the previous rolling window").
 * **Advanced Feature Engineering:** Begin exploring better features to improve model accuracy (e.g., cyclical time features for hours/months, historical carrier delay rates). **Crucial:** Ensure these new features do not use leaked post-departure data.
