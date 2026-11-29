@@ -1,6 +1,6 @@
 features:
   lead_minutes: 0              # time before scheduled departure when the prediction is made
-  windows_minutes: [30, 120, 360]
+  short_window_minutes: 60     # current state: count and mean delay
+  long_window_minutes: 240     # stable context: mean delay, delayed / severe share
   trend_minutes: 60            # last 60 min vs the 60 min before
-  hist_window_minutes: 120     # window that also gets median / max / severe share
   train_end: "2023-07-01"      # first date NOT in the training split

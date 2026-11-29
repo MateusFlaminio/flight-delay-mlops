@@ -48,6 +48,14 @@ REQUIRED_RAW_COLUMNS = (
     "DISTANCE",
 )
 
+CATEGORICAL_CODE_COLUMNS = (
+    "OP_UNIQUE_CARRIER",
+    "ORIGIN",
+    "ORIGIN_STATE_ABR",
+    "DEST",
+    "DEST_STATE_ABR",
+)
+
 LABEL_SOURCE_COLUMN = "ARR_DELAY_GROUP"
 
 # FL_DATE formats: ISO (API requests) and the raw BTS export ("1/3/2022 12:00:00 AM")
@@ -106,6 +114,14 @@ def filter_valid_flights(flights):
     kept = flights.loc[keep].copy()
     kept["FL_DATE"] = parse_flight_dates(kept["FL_DATE"], errors="raise")
     kept[TARGET_COLUMN] = delay_class[keep].to_numpy(dtype="int8")
+
+    # Normalize categorical codes (strip whitespace, uppercase, preserve missing as NaN)
+    for col in CATEGORICAL_CODE_COLUMNS:
+        if col in kept:
+            cleaned = kept[col].astype("string").str.strip().str.upper()
+            cleaned = cleaned.mask(cleaned.fillna("") == "")
+            kept[col] = cleaned.astype(object).where(cleaned.notna(), pd.NA)
+
     kept = kept.drop(columns=["CANCELLED", "DIVERTED"])
     return kept
 

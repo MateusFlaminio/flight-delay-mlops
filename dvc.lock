@@ -31,18 +31,15 @@ stages:
       size: 6586
     - path: src/features/build_features.py
       hash: md5
-      md5: 68b68adc088f37b8bf489f0eb4a775b5
-      size: 34058
+      md5: 15deef11730e6cf0b8a4b56ecb059b9b
+      size: 30730
     params:
       params.yaml:
         features:
           lead_minutes: 0
-          windows_minutes:
-          - 30
-          - 120
-          - 360
+          short_window_minutes: 60
+          long_window_minutes: 240
           trend_minutes: 60
-          hist_window_minutes: 120
           train_end: '2023-07-01'
     outs:
     - path: data/processed/feature_builder.joblib
@@ -51,9 +48,5 @@ stages:
       size: 24026
     - path: data/processed/features.parquet
       hash: md5
-      md5: d1825d42b67cdb462d08824c222d14a4
-      size: 456409462
-    - path: data/processed/features_meta.json
-      hash: md5
-      md5: bf68cb1bd7371af3d5d45a2311282ffe
-      size: 2200
+      md5: 28f0d2e60e190b23ed35ccc6a8e374b4
+      size: 344931848

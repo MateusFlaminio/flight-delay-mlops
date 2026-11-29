@@ -17,11 +17,12 @@ from src.features.build_features import (
     CLIP_MIN,
     DATE_COLUMN,
     DELAY_GROUP_COLUMN,
-    DELAY_GROUPS,
-    FEATURE_NAMES,
+    DELAYED_MIN,
+    FEATURE_DEFAULTS,
     FLIGHT_ID_COLUMN,
-    META_FILENAME,
+    PROBLEMS_FILENAME,
     ROW_FEATURES,
+    SEVERE_MIN,
     TRAFFIC_FEATURES,
     UNKNOWN_CODE,
     FlightFeatures,
@@ -30,12 +31,14 @@ from src.features.build_features import (
     clean_code,
     date_format_counts,
     date_time_problems,
-    delay_group_stats,
     departure_delay,
     departure_minutes,
+    feature_names,
     hhmm_to_minutes,
+    load_features_params,
     state_codes,
     validate_inputs,
+    window_config,
     window_feature_names,
 )
 
@@ -125,17 +128,26 @@ def make_flights(records):
     return pd.DataFrame(rows)
 
 
-def naive_window(frame, row, cfg):
-    """Count and clipped mean of the hist window, by brute force."""
+def naive_window(frame, row, cfg, window):
+    """Count, clipped mean, delayed share and severe share, by brute force."""
     sched = departure_minutes(frame).to_numpy()
     delay = departure_delay(frame).to_numpy()
     actual = sched + delay
     cutoff = sched[row] - cfg.lead
     mask = frame["ORIGIN"].to_numpy() == frame["ORIGIN"].iloc[row]
-    mask &= (actual >= cutoff - cfg.hist_window) & (actual < cutoff)
+    mask &= (actual >= cutoff - window) & (actual < cutoff)
     mask[row] = False
-    values = np.clip(delay[mask], CLIP_MIN, CLIP_MAX)
-    return int(mask.sum()), (float(values.mean()) if mask.any() else np.nan)
+    values = delay[mask]
+    n = int(mask.sum())
+    if n == 0:
+        return 0, np.nan, np.nan, np.nan
+    clipped = np.clip(values, CLIP_MIN, CLIP_MAX)
+    return (
+        n,
+        float(clipped.mean()),
+        float((values >= DELAYED_MIN).mean()),
+        float((values >= SEVERE_MIN).mean()),
+    )
 
 
 # --- helper functions -------------------------------------------------------
@@ -213,7 +225,7 @@ def test_transform_returns_builder_features_in_order(builder, flights):
 
 
 def test_feature_names_add_the_window_features():
-    assert FEATURE_NAMES == BUILDER_FEATURES + window_feature_names()
+    assert feature_names() == BUILDER_FEATURES + window_feature_names()
 
 
 def test_transform_dtypes_are_numeric(builder, flights):
@@ -234,7 +246,7 @@ def test_no_leakage_columns_in_output(builder, flights):
 
 
 def test_no_leak_columns_among_the_features():
-    for name in FEATURE_NAMES:
+    for name in feature_names():
         assert not name.startswith(("DEP_DELAY", "ARR_DELAY")), name
         assert name not in {TARGET_COLUMN, DATE_COLUMN}, name
 
@@ -408,24 +420,29 @@ def test_works_as_first_step_of_pipeline(flights):
 
 
 def test_window_feature_names_follow_the_config():
-    cfg = WindowConfig(windows=(30, 120), trend=45, hist_window=30)
+    cfg = WindowConfig(short_window=30, long_window=120, trend=45)
     assert window_feature_names(cfg) == [
         "ORIGIN_COUNT_30M",
         "ORIGIN_MEAN_DELAY_30M",
-        "ORIGIN_DELAYED_SHARE_30M",
-        "ORIGIN_MEDIAN_GROUP_30M",
-        "ORIGIN_SEVERE_SHARE_30M",
-        "ORIGIN_MAX_GROUP_30M",
-        "ORIGIN_COUNT_120M",
         "ORIGIN_MEAN_DELAY_120M",
         "ORIGIN_DELAYED_SHARE_120M",
+        "ORIGIN_SEVERE_SHARE_120M",
         "ORIGIN_TREND_45M",
     ]
 
 
-def test_hist_window_must_be_one_of_windows():
-    with pytest.raises(ValueError, match="hist_window"):
-        WindowConfig(windows=(30,), hist_window=120)
+def test_short_window_must_be_below_the_long_window():
+    with pytest.raises(ValueError, match="short_window"):
+        WindowConfig(short_window=120, long_window=120)
+
+
+def test_window_config_rejects_non_positive_sizes():
+    with pytest.raises(ValueError, match="short_window"):
+        WindowConfig(short_window=0, long_window=120)
+    with pytest.raises(ValueError, match="trend"):
+        WindowConfig(trend=0)
+    with pytest.raises(ValueError, match="lead"):
+        WindowConfig(lead=-1)
 
 
 def test_self_exclusion_hand_made_case():
@@ -436,7 +453,7 @@ def test_self_exclusion_hand_made_case():
             {"sched": 600, "delay": 5},  # B: actual 10:05
         ]
     )
-    cfg = WindowConfig(windows=(30,), trend=30, hist_window=30)
+    cfg = WindowConfig(short_window=30, long_window=120, trend=30)
 
     table = add_window_features(frame, cfg)
 
@@ -448,7 +465,7 @@ def test_self_exclusion_hand_made_case():
 def test_self_exclusion_with_lead():
     """A left 45 min early; with lead 30 its own departure is inside the window."""
     frame = make_flights([{"sched": 600, "delay": -45}])
-    cfg = WindowConfig(lead=30, windows=(30,), trend=30, hist_window=30)
+    cfg = WindowConfig(lead=30, short_window=30, long_window=120, trend=30)
 
     table = add_window_features(frame, cfg)
 
@@ -465,7 +482,7 @@ def test_scheduled_before_but_actual_after_the_cutoff_is_not_counted():
 
     table = add_window_features(frame)
 
-    assert table["ORIGIN_COUNT_120M"].tolist() == [0, 0]
+    assert table["ORIGIN_COUNT_60M"].tolist() == [0, 0]
 
 
 def test_window_crosses_midnight():
@@ -475,7 +492,7 @@ def test_window_crosses_midnight():
             {"date": "2022-01-04", "sched": 10, "delay": 0},  # 00:10
         ]
     )
-    cfg = WindowConfig(windows=(30,), trend=30, hist_window=30)
+    cfg = WindowConfig(short_window=30, long_window=120, trend=30)
 
     table = add_window_features(frame, cfg)
 
@@ -488,9 +505,9 @@ def test_start_of_data_has_empty_windows():
 
     table = add_window_features(frame)
 
-    assert table["ORIGIN_COUNT_120M"].iloc[0] == 0
+    assert table["ORIGIN_COUNT_60M"].iloc[0] == 0
     for name in window_feature_names():
-        if name != "ORIGIN_COUNT_120M" and "COUNT" not in name:
+        if "COUNT" not in name:
             assert np.isnan(table[name].iloc[0]), name
 
 
@@ -511,12 +528,29 @@ def test_window_features_match_the_naive_reference():
     table = add_window_features(frame, cfg)
 
     for row in range(len(frame)):
-        count, mean = naive_window(frame, row, cfg)
-        assert table["ORIGIN_COUNT_120M"].iloc[row] == count
+        count, mean, _, _ = naive_window(frame, row, cfg, cfg.short_window)
+        assert table[f"ORIGIN_COUNT_{cfg.short_window}M"].iloc[row] == count
         if count:
-            assert table["ORIGIN_MEAN_DELAY_120M"].iloc[row] == pytest.approx(mean)
+            assert table[f"ORIGIN_MEAN_DELAY_{cfg.short_window}M"].iloc[
+                row
+            ] == pytest.approx(mean)
         else:
-            assert np.isnan(table["ORIGIN_MEAN_DELAY_120M"].iloc[row])
+            assert np.isnan(table[f"ORIGIN_MEAN_DELAY_{cfg.short_window}M"].iloc[row])
+
+        count, mean, delayed, severe = naive_window(frame, row, cfg, cfg.long_window)
+        if count:
+            assert table[f"ORIGIN_MEAN_DELAY_{cfg.long_window}M"].iloc[
+                row
+            ] == pytest.approx(mean)
+            assert table[f"ORIGIN_DELAYED_SHARE_{cfg.long_window}M"].iloc[
+                row
+            ] == pytest.approx(delayed)
+            assert table[f"ORIGIN_SEVERE_SHARE_{cfg.long_window}M"].iloc[
+                row
+            ] == pytest.approx(severe)
+        else:
+            for prefix in ("MEAN_DELAY", "DELAYED_SHARE", "SEVERE_SHARE"):
+                assert np.isnan(table[f"ORIGIN_{prefix}_{cfg.long_window}M"].iloc[row])
 
 
 def test_future_departures_do_not_change_a_row():
@@ -584,7 +618,7 @@ def test_lead_moves_the_cutoff_earlier():
             {"origin": "JFK", "sched": 600, "delay": 20},  # actual 10:20
         ]
     )
-    cfg = WindowConfig(lead=60, windows=(30,), trend=30, hist_window=30)
+    cfg = WindowConfig(lead=60, short_window=30, long_window=120, trend=30)
 
     table = add_window_features(frame, cfg)
 
@@ -593,34 +627,75 @@ def test_lead_moves_the_cutoff_earlier():
     assert table["ORIGIN_MEAN_DELAY_30M"].iloc[1] == pytest.approx(-15.0)
 
     later = add_window_features(
-        frame, WindowConfig(lead=0, windows=(30,), trend=30, hist_window=30)
+        frame, WindowConfig(lead=0, short_window=30, long_window=120, trend=30)
     )
     assert later["ORIGIN_COUNT_30M"].tolist() == [0, 0]
 
 
-def test_delay_group_stats_match_numpy():
-    rng = np.random.default_rng(0)
-    histogram = rng.integers(0, 4, size=(20, len(DELAY_GROUPS))).astype("int32")
-    histogram[0] = 0
+def test_window_features_do_not_need_the_delay_group_column():
+    """DEP_DELAY_GROUP is only an input check; the windows use the signed minutes."""
+    frame = make_flights(
+        [
+            {"origin": "JFK", "sched": 540, "delay": -20},
+            {"origin": "JFK", "sched": 600, "delay": 20},
+        ]
+    )
 
-    stats = delay_group_stats(histogram)
+    pd.testing.assert_frame_equal(
+        add_window_features(frame),
+        add_window_features(frame.drop(columns=[DELAY_GROUP_COLUMN])),
+    )
 
-    for row in range(1, len(histogram)):
-        values = np.repeat(DELAY_GROUPS, histogram[row])
-        assert stats["count"][row] == len(values)
-        assert stats["mean"][row] == pytest.approx(values.mean())
-        assert stats["median"][row] == pytest.approx(np.median(values))
-        assert stats["max"][row] == pytest.approx(values.max())
-        assert stats["delayed"][row] == pytest.approx((values >= 1).mean())
-        assert stats["severe"][row] == pytest.approx((values >= 3).mean())
-    for name in ("mean", "median", "max"):
-        assert np.isnan(stats[name][0]), name
+
+# --- config (params.yaml) ---------------------------------------------------
+
+
+def test_load_features_params_defaults_without_a_file(tmp_path):
+    assert load_features_params(tmp_path / "missing.yaml") == FEATURE_DEFAULTS
+
+
+def test_load_features_params_overrides_the_defaults(tmp_path):
+    path = tmp_path / "params.yaml"
+    path.write_text(
+        "features:\n  short_window_minutes: 30\n  long_window_minutes: 90\n"
+    )
+
+    params = load_features_params(path)
+
+    assert params["short_window_minutes"] == 30
+    assert params["long_window_minutes"] == 90
+    assert params["trend_minutes"] == FEATURE_DEFAULTS["trend_minutes"]
+
+
+def test_load_features_params_rejects_the_old_window_keys(tmp_path):
+    """The replaced windows_minutes / hist_window_minutes must fail, not be ignored."""
+    path = tmp_path / "params.yaml"
+    path.write_text(
+        "features:\n  windows_minutes: [30, 120]\n  hist_window_minutes: 120\n"
+    )
+
+    with pytest.raises(ValueError, match="windows_minutes"):
+        load_features_params(path)
+
+
+def test_window_config_reads_the_params_dict():
+    cfg = window_config(
+        {
+            "lead_minutes": 30,
+            "short_window_minutes": 45,
+            "long_window_minutes": 180,
+            "trend_minutes": 15,
+            "train_end": "2023-07-01",
+        }
+    )
+
+    assert cfg == WindowConfig(lead=30, short_window=45, long_window=180, trend=15)
 
 
 # --- CLI (main) -------------------------------------------------------------
 
 
-def test_main_writes_features_builder_and_metadata(flights, tmp_path, monkeypatch):
+def test_main_writes_features_and_builder(flights, tmp_path, monkeypatch):
     input_path = tmp_path / "flights_clean.parquet"
     output_path = tmp_path / "out" / "features.parquet"
     flights.to_parquet(input_path, index=False)
@@ -631,7 +706,7 @@ def test_main_writes_features_builder_and_metadata(flights, tmp_path, monkeypatc
     build_features.main()
 
     table = pd.read_parquet(output_path)
-    assert list(table.columns) == FEATURE_NAMES + [
+    assert list(table.columns) == feature_names() + [
         FLIGHT_ID_COLUMN,
         DATE_COLUMN,
         TARGET_COLUMN,
@@ -640,14 +715,13 @@ def test_main_writes_features_builder_and_metadata(flights, tmp_path, monkeypatc
     assert table[TARGET_COLUMN].tolist() == flights[TARGET_COLUMN].tolist()
     assert table[FLIGHT_ID_COLUMN].tolist() == [0, 1, 2]
     assert pd.api.types.is_datetime64_any_dtype(table[DATE_COLUMN])
+    assert not (output_path.parent / PROBLEMS_FILENAME).exists()
 
     loaded = joblib.load(output_path.parent / BUILDER_FILENAME)
     assert isinstance(loaded, FlightFeatures)
-
-    metadata = pd.read_json(output_path.parent / META_FILENAME, typ="series")
-    assert metadata["n_rows"] == len(flights)
-    assert set(metadata["features"]) == set(FEATURE_NAMES)
-    assert "git_commit" in metadata
+    pd.testing.assert_frame_equal(
+        loaded.transform(flights), FlightFeatures().fit(flights).transform(flights)
+    )
 
 
 # --- raw BTS date format ----------------------------------------------------
@@ -757,5 +831,5 @@ def test_main_stops_and_lists_malformed_rows(flights, tmp_path, monkeypatch):
         build_features.main()
 
     assert not output_path.exists()
-    problems = pd.read_csv(tmp_path / "date_time_problems.csv")
+    problems = pd.read_csv(tmp_path / PROBLEMS_FILENAME)
     assert problems["row"].tolist() == [1]

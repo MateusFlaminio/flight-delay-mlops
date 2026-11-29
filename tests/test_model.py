@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 from serving.app import app
 from serving.schemas import FlightRecord
 from src.data.preprocess import TARGET_COLUMN
-from src.features.build_features import DELAY_GROUP_COLUMN
 from src.models.registry import (
     current_production_version,
     production_model_uri,
@@ -42,7 +41,6 @@ def data_path(tmp_path):
             "DEST_CITY_NAME": ["Los Angeles, CA", "New York, NY"][i % 2],
             "CRS_DEP_TIME": 600 + (i % 15) * 100,
             "CRS_ARR_TIME": 900 + (i % 12) * 100,
-            DELAY_GROUP_COLUMN: [0, 1, 2, 3][i % 4],
             "DISTANCE": 2475.0,
             TARGET_COLUMN: [1, 1, 2, 3][i % 4],
         }

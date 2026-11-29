@@ -18,4 +18,3 @@ stages:
     outs:
       - data/processed/features.parquet
       - data/processed/feature_builder.joblib
-      - data/processed/features_meta.json

@@ -6,8 +6,6 @@ The features come from two places:
   distance), the airport traffic shares and the integer codes of carriers,
   airports and states. fit should only see the training split; transform then
   works on any flight, including a single request.
-
-
 - add_window_features(): causal per-origin delay windows. For every flight it
   looks only at the departures that already happened at its cutoff
   (scheduled departure - lead_minutes) and never counts the flight's own
@@ -18,9 +16,10 @@ No leaked post-departure data:
 - Window features never use an event at or after the cutoff, and the flight's
   own delay never enters its own features.
 - The encoder and traffic shares are fit on the training split only (main()).
-- DEP_DELAY (signed minutes, negative = left early) and DEP_DELAY_GROUP are
-  read for the window timing and never written out as features. main() fails
-  if a DEP_DELAY*/ARR_DELAY* column ends up among the features.
+- DEP_DELAY (signed minutes, negative = left early) times and fills the windows
+  and is never written out as a feature. The delay-group and ARR_DELAY columns
+  only serve the input checks. main() fails if a DEP_DELAY*/ARR_DELAY* column
+  ends up among the features.
 
 run: uv run python src/features/build_features.py
     -> data/processed/features.parquet (features + FLIGHT_ID + FL_DATE + label)
@@ -58,12 +57,13 @@ from src.data.preprocess import TARGET_COLUMN, parse_flight_dates, DELAY_CLASS_B
 # ---------------------------------------------------------------------------
 
 MINUTES_PER_DAY = 24 * 60
-UNKNOWN_CODE = -1
+UNKNOWN_CODE = -1  # code of an unseen or missing category
 
 DEFAULT_INPUT_PATH = ROOT / "data/processed/flights_clean.parquet"
 DEFAULT_OUTPUT_PATH = ROOT / "data/processed/features.parquet"
 PARAMS_PATH = ROOT / "params.yaml"
 BUILDER_FILENAME = "feature_builder.joblib"
+PROBLEMS_FILENAME = "date_time_problems.csv"
 
 # Not features: kept in the dataset so training can split chronologically and
 # match rows back to flights_clean.parquet.
@@ -71,10 +71,12 @@ DATE_COLUMN = "FL_DATE"
 FLIGHT_ID_COLUMN = "FLIGHT_ID"
 NON_FEATURE_COLUMNS = {FLIGHT_ID_COLUMN, DATE_COLUMN, TARGET_COLUMN}
 
+# Scheduled times (HHMM, local time) checked before building features
+TIME_COLUMNS = ["CRS_DEP_TIME", "CRS_ARR_TIME"]
 
-# Post-departure columns. They time and fill the windows, and are never features.
-# DEP_DELAY is signed: negative = left early, so early departures keep their real
-# minutes instead of an approximation from the DEP_DELAY_GROUP bucket.
+# Post-departure columns, never features. DEP_DELAY times and fills the windows;
+# it is signed (negative = left early), so early departures keep their real
+# minutes. DEP_DELAY_GROUP is only used by validate_inputs.
 DEP_DELAY_COLUMN = "DEP_DELAY"
 DELAY_GROUP_COLUMN = "DEP_DELAY_GROUP"
 LEAKY_PREFIXES = ("DEP_DELAY", "ARR_DELAY")
@@ -105,18 +107,17 @@ CLIP_MIN, CLIP_MAX = -15.0, 180.0
 # Same cuts as the target classes: 15+ min late = MODERATE or worse, 60+ = SEVERE
 DELAYED_MIN, SEVERE_MIN = 15.0, 60.0
 
-# DEP_DELAY_GROUP is an ordinal bucket of 15 min: -2 = more than 15 min early,
+# Delay groups (BTS) are buckets of 15 min: -2 = more than 15 min early,
 # -1 = 1-15 min early, 0 = 0-14 min late, ..., 12 = 180+ min late.
-# The histogram statistics treat the bucket as a number.
-DELAY_GROUPS = np.arange(-2.0, 13.0)
+GROUP_MIN, GROUP_MAX = -2.0, 12.0
 
 # Default values of params.yaml -> features. WindowConfig reads them too, so
 # there is one source of truth.
 FEATURE_DEFAULTS = {
     "lead_minutes": 0,  # time before the scheduled departure of the prediction
-    "windows_minutes": [30, 120, 360],
+    "short_window_minutes": 60,  # current state: count and mean delay
+    "long_window_minutes": 240,  # stable context: mean delay, delayed / severe share
     "trend_minutes": 60,  # last 60 min vs the 60 min before
-    "hist_window_minutes": 120,  # window that also gets median / p90 / max
     "train_end": "2023-07-01",  # first date NOT in the training split
 }
 
@@ -155,41 +156,37 @@ CATEGORICAL_FEATURES = [
 # add_window_features(); their names come from the config (window_feature_names).
 BUILDER_FEATURES = ROW_FEATURES + TRAFFIC_FEATURES + CATEGORICAL_FEATURES
 
-# Scheduled times (HHMM, local time) checked before building features
-TIME_COLUMNS = ["CRS_DEP_TIME", "CRS_ARR_TIME"]
-PROBLEMS_FILENAME = "date_time_problems.csv"
-
-
 # ---------------------------------------------------------------------------
 # Config: window sizes and params.yaml
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
 class WindowConfig:
     """
     Window settings, all in minutes.
 
     lead: the prediction is made `lead` minutes before the scheduled departure,
         so a flight only sees departures before (scheduled departure - lead).
-    windows: sizes of the windows [cutoff - W, cutoff).
+    short_window: the current state of the airport (count and mean delay).
+    long_window: the stable context (mean delay, delayed share, severe share).
     trend: compares the last `trend` minutes with the `trend` minutes before.
-    hist_window: the window that also gets the median / p90 / max statistics.
-        Must be one of `windows`.
     """
 
     lead: int = FEATURE_DEFAULTS["lead_minutes"]
-    windows: tuple = tuple(FEATURE_DEFAULTS["windows_minutes"])
+    short_window: int = FEATURE_DEFAULTS["short_window_minutes"]
+    long_window: int = FEATURE_DEFAULTS["long_window_minutes"]
     trend: int = FEATURE_DEFAULTS["trend_minutes"]
-    hist_window: int = FEATURE_DEFAULTS["hist_window_minutes"]
 
     def __post_init__(self):
         if self.lead < 0:
             raise ValueError(f"lead must be >= 0, got {self.lead}")
         if self.trend <= 0:
             raise ValueError(f"trend must be > 0, got {self.trend}")
-        if not self.windows or any(window <= 0 for window in self.windows):
-            raise ValueError(f"windows must be positive minutes, got {self.windows}")
-        if self.hist_window not in self.windows:
+        if not 0 < self.short_window < self.long_window:
             raise ValueError(
-                f"hist_window {self.hist_window} is not in windows {self.windows}"
+                "need 0 < short_window < long_window, got "
+                f"{self.short_window} and {self.long_window}"
             )
 
 
@@ -198,22 +195,15 @@ DEFAULT_WINDOW_CONFIG = WindowConfig()
 
 def window_feature_names(cfg=DEFAULT_WINDOW_CONFIG):
     """Names of the window features, generated from the config (nothing hard-coded)."""
-    names = []
-    for window in cfg.windows:
-        names += [
-            f"ORIGIN_COUNT_{window}M",
-            f"ORIGIN_MEAN_DELAY_{window}M",
-            f"ORIGIN_DELAYED_SHARE_{window}M",
-        ]
-        if window == cfg.hist_window:
-            names += [
-                f"ORIGIN_MEDIAN_GROUP_{window}M",
-                f"ORIGIN_P90_GROUP_{window}M",
-                f"ORIGIN_SEVERE_SHARE_{window}M",
-                f"ORIGIN_MAX_GROUP_{window}M",
-            ]
-    names.append(f"ORIGIN_TREND_{cfg.trend}M")
-    return names
+    short, long = cfg.short_window, cfg.long_window
+    return [
+        f"ORIGIN_COUNT_{short}M",
+        f"ORIGIN_MEAN_DELAY_{short}M",
+        f"ORIGIN_MEAN_DELAY_{long}M",
+        f"ORIGIN_DELAYED_SHARE_{long}M",
+        f"ORIGIN_SEVERE_SHARE_{long}M",
+        f"ORIGIN_TREND_{cfg.trend}M",
+    ]
 
 
 def feature_names(cfg=DEFAULT_WINDOW_CONFIG):
@@ -227,7 +217,15 @@ def load_features_params(path=PARAMS_PATH):
     if not path.exists():
         return dict(FEATURE_DEFAULTS)
     data = yaml.safe_load(path.read_text()) or {}
-    return {**FEATURE_DEFAULTS, **(data.get("features") or {})}
+    section = data.get("features") or {}
+    unknown = sorted(set(section) - set(FEATURE_DEFAULTS))
+    if unknown:
+        # e.g. the old windows_minutes / hist_window_minutes: fail, don't ignore
+        raise ValueError(
+            f"Unknown key(s) in {path.name} -> features: {unknown}. "
+            f"Valid keys: {sorted(FEATURE_DEFAULTS)}"
+        )
+    return {**FEATURE_DEFAULTS, **section}
 
 
 def window_config(params=None):
@@ -235,9 +233,9 @@ def window_config(params=None):
     params = load_features_params() if params is None else params
     return WindowConfig(
         lead=int(params["lead_minutes"]),
-        windows=tuple(int(window) for window in params["windows_minutes"]),
+        short_window=int(params["short_window_minutes"]),
+        long_window=int(params["long_window_minutes"]),
         trend=int(params["trend_minutes"]),
-        hist_window=int(params["hist_window_minutes"]),
     )
 
 
@@ -313,7 +311,7 @@ def departure_delay(flights):
 
 def delay_to_group(minutes):
     """Delay in minutes -> delay group (-2 = more than 15 min early ... 12 = 180+)."""
-    return np.clip(np.floor(minutes / 15), DELAY_GROUPS[0], DELAY_GROUPS[-1])
+    return np.clip(np.floor(minutes / 15), GROUP_MIN, GROUP_MAX)
 
 
 # ---------------------------------------------------------------------------
@@ -456,15 +454,13 @@ def row_features(flights):
 
     features = pd.DataFrame(index=flights.index)
 
-    # Time of day: delays build up through the day
-    # TODO: times are local to each airport, there is no timezone conversion yet.
+    # Time of day: delays build up through the day.
+    # NOTE: times are local to each airport, there is no timezone conversion yet.
     features["DEP_MINUTE"] = dep
     features["DEP_HOUR"] = dep // 60
     features["DEP_SIN"] = np.sin(2 * np.pi * dep / MINUTES_PER_DAY)
     features["DEP_COS"] = np.cos(2 * np.pi * dep / MINUTES_PER_DAY)
 
-    # Careful with timezones!!!!
-    # TODO: To discuss with the team
     features["DISTANCE"] = pd.to_numeric(flights["DISTANCE"], errors="coerce")
 
     # Calendar: circular representation of month and day-of-month
@@ -482,7 +478,7 @@ def row_features(flights):
     features["ORIGIN"] = clean_code(flights["ORIGIN"])
     features["DEST"] = clean_code(flights["DEST"])
 
-    # probably we don't need to learn the state codes, but let's keep them for now
+    # States are mostly redundant with the airport; kept until an ablation says so
     features["ORIGIN_STATE"] = state_codes(flights, "ORIGIN")
     features["DEST_STATE"] = state_codes(flights, "DEST")
     return features
@@ -499,67 +495,29 @@ def row_features(flights):
 # ---------------------------------------------------------------------------
 
 
-def group_index(values):
-    """DEP_DELAY_GROUP values -> column index into DELAY_GROUPS (clipped)."""
-    clipped = np.clip(values, DELAY_GROUPS[0], DELAY_GROUPS[-1])
-    return (clipped - DELAY_GROUPS[0]).astype("int16")
-
-
-def cumulative_histogram(event_groups, n_groups):
-    """
-    One row per event, one column per delay group, then cumulative over time.
-    Histogram of any window = cumulative[high] - cumulative[low].
-    """
-    counts = np.zeros((len(event_groups) + 1, n_groups), dtype="int32")
-    counts[np.arange(1, len(event_groups) + 1), event_groups] = 1
-    return np.cumsum(counts, axis=0)
-
-
-def group_at_rank(cumulative, rank):
-    """Delay group of the rank-th smallest event (rank is 1-based, one per row)."""
-    index = (cumulative < rank[:, None]).sum(axis=1)
-    return DELAY_GROUPS[np.minimum(index, len(DELAY_GROUPS) - 1)]
-
-
-def delay_group_stats(histogram):
-    """
-    Histogram of delay groups -> median, p90 and max delay group.
-    Only order statistics live here; the mean and the shares come from the minutes
-    in window_sums. Empty window -> NaN.
-    """
-    count = histogram.sum(axis=1).astype("int64")
-    cumulative = np.cumsum(histogram, axis=1)
-
-    # Average the two middle values when the count is even, like pandas' median
-    median = (
-        group_at_rank(cumulative, (count + 1) // 2)
-        + group_at_rank(cumulative, count // 2 + 1)
-    ) / 2.0
-    # ceil(0.9 * count) in integer arithmetic, so there is no float rounding
-    p90 = group_at_rank(cumulative, np.maximum((9 * count + 9) // 10, 1))
-    highest = DELAY_GROUPS[
-        len(DELAY_GROUPS) - 1 - np.argmax(histogram[:, ::-1] > 0, axis=1)
-    ]
-
-    stats = {"median": median, "p90": p90, "max": highest}
-    empty = count == 0
-    for name in stats:
-        stats[name][empty] = np.nan
-    return stats
+# The six features, each answering a different question about the airport:
+#   COUNT (short)         how many flights left lately: how far to trust the mean
+#   MEAN_DELAY (short)    how late is it right now
+#   MEAN_DELAY (long)     how late has it been: slower and less noisy
+#   DELAYED_SHARE (long)  how often flights leave 15+ min late (class 2 boundary)
+#   SEVERE_SHARE (long)   how often they leave 60+ min late (class 3 boundary)
+#   TREND                 getting worse or better (last period minus the one before)
+# Counts and shares only use the long window: in a short window they are made of a
+# handful of flights and mostly noise. Median, p90 and max were left out: they
+# overlap with the mean and the shares, or depend on a single flight.
 
 
 @dataclass
 class OriginEvents:
     """All departures of ONE origin, sorted by actual departure minute."""
 
-    t: np.ndarray  # (n,)    actual departure minute, sorted
-    cum_minutes: np.ndarray  # (n+1,)  cumulative clipped delay minutes, leading 0
-    cum_delayed: np.ndarray  # (n+1,)  cumulative count of delay >= 15 min
-    cum_severe: np.ndarray  # (n+1,)  cumulative count of delay >= 60 min
-    cum_hist: np.ndarray  # (n+1,15) cumulative histogram of delay groups
+    t: np.ndarray  # (n,)   actual departure minute, sorted
+    cum_minutes: np.ndarray  # (n+1,) cumulative clipped delay minutes, leading 0
+    cum_delayed: np.ndarray  # (n+1,) cumulative count of delay >= 15 min
+    cum_severe: np.ndarray  # (n+1,) cumulative count of delay >= 60 min
 
     @classmethod
-    def build(cls, t, delay_min, group_idx):
+    def build(cls, t, delay_min):
         """Inputs must already be sorted by t."""
         clipped = np.clip(delay_min, CLIP_MIN, CLIP_MAX).astype("float64")
 
@@ -571,23 +529,21 @@ class OriginEvents:
             cum_minutes=cumulative(clipped),
             cum_delayed=cumulative(delay_min >= DELAYED_MIN),
             cum_severe=cumulative(delay_min >= SEVERE_MIN),
-            cum_hist=cumulative_histogram(group_idx, len(DELAY_GROUPS)),
         )
 
 
-def window_sums(ev, lo, hi, own_t, own_min, own_group, with_hist=False):
+def window_sums(ev, lo, hi, own_t, own_min):
     """
     Sums over the departures in [lo, hi), one value per query flight.
 
     ev: OriginEvents of the flight's origin.
     lo, hi: window edges of every query flight (arrays).
-    own_t, own_min, own_group: the query flight's OWN actual departure minute,
-        delay minutes and delay-group index. If its own departure falls inside its
-        window it is subtracted again, so a flight never sees itself. This
-        matters: more than half of the flights leave before their schedule.
+    own_t, own_min: the query flight's OWN actual departure minute and delay
+        minutes. If its own departure falls inside its window it is subtracted
+        again, so a flight never sees itself. This matters: more than half of the
+        flights leave before their schedule.
 
-    Returns (count, clipped minutes, delayed count, severe count, histogram).
-    The histogram is only built when with_hist is True (else None).
+    Returns (count, clipped minutes, delayed count, severe count).
     """
     start = np.searchsorted(ev.t, lo, side="left")
     stop = np.searchsorted(ev.t, hi, side="left")
@@ -603,13 +559,7 @@ def window_sums(ev, lo, hi, own_t, own_min, own_group, with_hist=False):
         ev.cum_delayed[stop] - ev.cum_delayed[start] - own * (own_min >= DELAYED_MIN)
     )
     severe = ev.cum_severe[stop] - ev.cum_severe[start] - own * (own_min >= SEVERE_MIN)
-
-    hist = None
-    if with_hist:
-        hist = ev.cum_hist[stop] - ev.cum_hist[start]
-        rows = np.flatnonzero(own)
-        hist[rows, own_group[rows]] -= 1
-    return n, minutes, delayed, severe, hist
+    return n, minutes, delayed, severe
 
 
 def safe_mean(total, n):
@@ -617,34 +567,31 @@ def safe_mean(total, n):
     return total / np.where(n > 0, n, np.nan)
 
 
-def origin_features(ev, cutoff, own_t, own_min, own_group, cfg):
+def origin_features(ev, cutoff, own_t, own_min, cfg):
     """
     All window features for the flights of ONE origin.
-    cutoff, own_t, own_min, own_group: one value per flight (arrays).
+    cutoff, own_t, own_min: one value per flight (arrays).
     Returns {feature name: array}, with the names of window_feature_names(cfg).
     """
+    short, long, trend = cfg.short_window, cfg.long_window, cfg.trend
     out = {}
-    for window in cfg.windows:
-        with_hist = window == cfg.hist_window
-        n, total, delayed, severe, hist = window_sums(
-            ev, cutoff - window, cutoff, own_t, own_min, own_group, with_hist
-        )
-        out[f"ORIGIN_COUNT_{window}M"] = n
-        out[f"ORIGIN_MEAN_DELAY_{window}M"] = safe_mean(total, n)
-        out[f"ORIGIN_DELAYED_SHARE_{window}M"] = safe_mean(delayed, n)
-        if with_hist:
-            stats = delay_group_stats(hist)
-            out[f"ORIGIN_MEDIAN_GROUP_{window}M"] = stats["median"]
-            out[f"ORIGIN_P90_GROUP_{window}M"] = stats["p90"]
-            out[f"ORIGIN_SEVERE_SHARE_{window}M"] = safe_mean(severe, n)
-            out[f"ORIGIN_MAX_GROUP_{window}M"] = stats["max"]
+
+    # Short window: how busy and how late the airport is right now
+    n, total, _, _ = window_sums(ev, cutoff - short, cutoff, own_t, own_min)
+    out[f"ORIGIN_COUNT_{short}M"] = n
+    out[f"ORIGIN_MEAN_DELAY_{short}M"] = safe_mean(total, n)
+
+    # Long window: the more stable picture, and how often flights are late
+    n, total, delayed, severe = window_sums(ev, cutoff - long, cutoff, own_t, own_min)
+    out[f"ORIGIN_MEAN_DELAY_{long}M"] = safe_mean(total, n)
+    out[f"ORIGIN_DELAYED_SHARE_{long}M"] = safe_mean(delayed, n)
+    out[f"ORIGIN_SEVERE_SHARE_{long}M"] = safe_mean(severe, n)
 
     # Trend: mean delay of the last `trend` minutes minus the `trend` before.
     # NaN when either of the two windows is empty.
-    t = cfg.trend
-    n1, s1, *_ = window_sums(ev, cutoff - t, cutoff, own_t, own_min, own_group)
-    n2, s2, *_ = window_sums(ev, cutoff - 2 * t, cutoff - t, own_t, own_min, own_group)
-    out[f"ORIGIN_TREND_{t}M"] = safe_mean(s1, n1) - safe_mean(s2, n2)
+    n1, s1, _, _ = window_sums(ev, cutoff - trend, cutoff, own_t, own_min)
+    n2, s2, _, _ = window_sums(ev, cutoff - 2 * trend, cutoff - trend, own_t, own_min)
+    out[f"ORIGIN_TREND_{trend}M"] = safe_mean(s1, n1) - safe_mean(s2, n2)
     return out
 
 
@@ -652,7 +599,7 @@ def add_window_features(flights, cfg=DEFAULT_WINDOW_CONFIG):
     """
     Causal per-origin delay windows, one row per flight, same index as `flights`.
 
-    flights: needs ORIGIN, FL_DATE, CRS_DEP_TIME, DEP_DELAY and DEP_DELAY_GROUP.
+    flights: needs ORIGIN, FL_DATE, CRS_DEP_TIME and DEP_DELAY.
     A flight only sees departures with actual_dep in [cutoff - W, cutoff), where
     cutoff = scheduled departure - cfg.lead, and never its own departure.
     Needs no fit, since it only looks backwards. Flights with a missing ORIGIN
@@ -661,18 +608,15 @@ def add_window_features(flights, cfg=DEFAULT_WINDOW_CONFIG):
     flights = as_frame(flights)
     scheduled = departure_minutes(flights)
     delay = departure_delay(flights)
-    group = pd.to_numeric(flights[DELAY_GROUP_COLUMN], errors="coerce")
     for name, values in (
         ("scheduled departure", scheduled),
         (DEP_DELAY_COLUMN, delay),
-        (DELAY_GROUP_COLUMN, group),
     ):
         if values.isna().any():
             raise ValueError(f"{name} has missing or malformed values; run the checks")
 
     sched = scheduled.to_numpy(dtype="int64")
     delay = delay.to_numpy(dtype="float64")
-    group = group_index(group.to_numpy(dtype="float64"))
     actual = sched + delay  # minute at which each flight really left
 
     result = {
@@ -681,14 +625,9 @@ def add_window_features(flights, cfg=DEFAULT_WINDOW_CONFIG):
     }
     for rows in flights.groupby("ORIGIN", sort=False).indices.values():
         order = rows[np.argsort(actual[rows], kind="stable")]
-        events = OriginEvents.build(actual[order], delay[order], group[order])
+        events = OriginEvents.build(actual[order], delay[order])
         features = origin_features(
-            events,
-            sched[order] - cfg.lead,
-            actual[order],
-            delay[order],
-            group[order],
-            cfg,
+            events, sched[order] - cfg.lead, actual[order], delay[order], cfg
         )
         for name, values in features.items():
             result[name][order] = values  # write back by original position
