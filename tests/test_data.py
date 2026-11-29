@@ -55,6 +55,46 @@ def test_filter_valid_flights():
     assert cleaned_df.iloc[0][TARGET_COLUMN] == 1
 
 
+def raw_flight(**overrides):
+    """One raw BTS flight, as read from a new labels round."""
+    data = {
+        "DAY_OF_WEEK": [1],
+        "FL_DATE": ["2022-01-01"],
+        "OP_UNIQUE_CARRIER": [" aa "],
+        "ORIGIN": [" jfk"],
+        "ORIGIN_CITY_NAME": ["New York, NY"],
+        "DEST": ["XYZ"],
+        "DEST_CITY_NAME": ["New Airport, TX"],
+        "CRS_DEP_TIME": [900],
+        "DEP_DELAY_GROUP": [0.0],
+        "CRS_ARR_TIME": [1200],
+        "ARR_DELAY_GROUP": [0.0],
+        "CANCELLED": [0.0],
+        "DIVERTED": [0.0],
+        "DISTANCE": [100.0],
+    }
+    data.update(overrides)
+    return pd.DataFrame(data)
+
+
+def test_filter_valid_flights_normalizes_categorical_codes():
+    """Casing/whitespace must not create a second 'new' category downstream."""
+    cleaned = filter_valid_flights(raw_flight())
+    assert cleaned.loc[0, "OP_UNIQUE_CARRIER"] == "AA"
+    assert cleaned.loc[0, "ORIGIN"] == "JFK"
+
+
+def test_filter_valid_flights_keeps_unseen_airport():
+    """A brand-new airport is data, not an error: the feature fallback handles it."""
+    cleaned = filter_valid_flights(raw_flight())
+    assert cleaned.loc[0, "DEST"] == "XYZ"
+
+
+def test_filter_valid_flights_keeps_missing_codes_missing():
+    cleaned = filter_valid_flights(raw_flight(ORIGIN=[None]))
+    assert pd.isna(cleaned.loc[0, "ORIGIN"])
+
+
 def test_parse_flight_dates_iso_and_raw_bts_format():
     """The raw BTS export writes FL_DATE as '1/3/2022 12:00:00 AM', the API as ISO."""
     dates = parse_flight_dates(

@@ -9,7 +9,7 @@ from sklearn.pipeline import Pipeline
 
 from src.data.preprocess import TARGET_COLUMN
 from src.data.split import MonthlySplit, describe, holdout_split, month_index
-from src.features.build_features import FlightFeatures
+from src.features.build_features import DELAY_GROUP_COLUMN, FlightFeatures
 
 
 @pytest.fixture
@@ -28,6 +28,7 @@ def flights():
             "DEST_CITY_NAME": ["Los Angeles, CA", "New York, NY"] * (n // 2),
             "CRS_DEP_TIME": [900, 1700] * (n // 2),
             "DISTANCE": [2475.0] * n,
+            DELAY_GROUP_COLUMN: [0, 1, 2, 3] * (n // 4),
             TARGET_COLUMN: [1, 2, 3, 1] * (n // 4),
         }
     )

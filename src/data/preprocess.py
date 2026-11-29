@@ -11,7 +11,6 @@ DEFAULT_PROCESSED_PATH = "data/processed/flights_clean.parquet"
 
 TARGET_COLUMN = "ARR_DELAY_CLASS"
 
-EARLY = 0
 ON_TIME = 1
 MODERATE = 2
 SEVERE = 3
@@ -34,11 +33,15 @@ REQUIRED_RAW_COLUMNS = (
     "OP_UNIQUE_CARRIER",
     "ORIGIN",
     "ORIGIN_CITY_NAME",
+    "ORIGIN_STATE_ABR",
     "DEST",
     "DEST_CITY_NAME",
+    "DEST_STATE_ABR",
     "CRS_DEP_TIME",
     "DEP_DELAY_GROUP",
+    "DEP_DELAY",
     "CRS_ARR_TIME",
+    "ARR_DELAY",
     "ARR_DELAY_GROUP",
     "CANCELLED",
     "DIVERTED",
