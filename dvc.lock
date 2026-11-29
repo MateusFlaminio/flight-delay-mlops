@@ -6,39 +6,54 @@ stages:
     deps:
     - path: data/raw/bts_22_23.csv
       hash: md5
-      md5: c96c3630090d20a1e073738e1ca884d6
-      size: 1437648532
+      md5: 443fe3e03826570e326baabc0f9d65c9
+      size: 1573891595
     - path: src/data/preprocess.py
       hash: md5
-      md5: 4ab6494a1c22956b5dbc03cecdd58ccd
-      size: 6516
+      md5: 8bf5649abe84446eb5e0b6038a38d531
+      size: 6586
     outs:
     - path: data/processed/flights_clean.parquet
       hash: md5
-      md5: ffbcbf3c1b8684e17bbec895a84208f3
-      size: 112346126
+      md5: 32cfdc140c60f1bd55a3b666d0e92297
+      size: 147689449
   build_features:
     cmd: python src/features/build_features.py 
       data/processed/flights_clean.parquet data/processed/features.parquet
     deps:
     - path: data/processed/flights_clean.parquet
       hash: md5
-      md5: b15ad084a62956fe363d7d63da4679f6
-      size: 24940754
+      md5: 32cfdc140c60f1bd55a3b666d0e92297
+      size: 147689449
     - path: src/data/preprocess.py
       hash: md5
-      md5: ddf15652e2a239b3b414d89ee987c6ce
-      size: 5361
+      md5: 8bf5649abe84446eb5e0b6038a38d531
+      size: 6586
     - path: src/features/build_features.py
       hash: md5
-      md5: d54483ae05d8741aa3966d344c12ed8e
-      size: 10243
+      md5: 68b68adc088f37b8bf489f0eb4a775b5
+      size: 34058
+    params:
+      params.yaml:
+        features:
+          lead_minutes: 0
+          windows_minutes:
+          - 30
+          - 120
+          - 360
+          trend_minutes: 60
+          hist_window_minutes: 120
+          train_end: '2023-07-01'
     outs:
     - path: data/processed/feature_builder.joblib
       hash: md5
-      md5: 8b7954d4d9c85b7698acd46a618a5a85
-      size: 18319
+      md5: 49b836ca95ba6902ece2a4befce1c660
+      size: 24026
     - path: data/processed/features.parquet
       hash: md5
-      md5: 5dd91916a4ef241f0332f9e25055cc9e
-      size: 30027261
+      md5: d1825d42b67cdb462d08824c222d14a4
+      size: 456409462
+    - path: data/processed/features_meta.json
+      hash: md5
+      md5: bf68cb1bd7371af3d5d45a2311282ffe
+      size: 2200
