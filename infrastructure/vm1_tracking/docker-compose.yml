@@ -32,8 +32,6 @@ services:
     volumes:
       # named volume: survives git clean / runner checkouts
       - mlflow_artifacts:/mlflow/artifacts
-    environment:
-      MLFLOW_SERVER_ALLOWED_HOSTS: "localhost:*,127.0.0.1:*,host.docker.internal:5000,mlflow:5000,mlflow_server:5000"
     command: >
       mlflow server
       --host 0.0.0.0
@@ -49,12 +47,11 @@ services:
       start_period: 30s
     networks:
       - mlflow-net
-      - mlflow_shared
 
   dvc-worker:
     build:
       context: .
-      dockerfile: Dockerfile.dvc
+      dockerfile: Dockerfile.dvc-worker
     profiles: ["jobs"]
     entrypoint: []                       # so `run ... sh script.sh` isn't hijacked by the image's entrypoint
     user: "1001:1001"
@@ -73,6 +70,3 @@ volumes:
 networks:
   mlflow-net:
     driver: bridge
-  
-  mlflow_shared:
-    external: true
