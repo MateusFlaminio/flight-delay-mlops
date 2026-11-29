@@ -796,7 +796,7 @@
               }
             ]
           },
-          "noValue": "METRIC NOT CONFIGURED"
+          "noValue": "INSUFFICIENT TRAFFIC"
         },
         "overrides": []
       },
