@@ -82,6 +82,7 @@ def test_load_model_loads_resolved_version_once(monkeypatch) -> None:
         serving_app,
         "mlflow",
         SimpleNamespace(
+            set_tracking_uri=Mock(),
             MlflowClient=lambda: client,
             pyfunc=SimpleNamespace(load_model=load_model),
         ),
