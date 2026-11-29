@@ -37,7 +37,7 @@
         "type": "query",
         "datasource": {
           "type": "prometheus",
-          "uid": "${datasource}"
+          "uid": "prometheus"
         },
         "definition": "label_values(flight_model_f1_macro, model_version)",
         "query": {
@@ -61,7 +61,7 @@
         "type": "query",
         "datasource": {
           "type": "prometheus",
-          "uid": "${datasource}"
+          "uid": "prometheus"
         },
         "definition": "label_values(flight_subgroup_f1_macro, group_type)",
         "query": {
@@ -98,7 +98,7 @@
       "description": "Share of released ground-truth labels matched to logged predictions. Low values mean the join is broken, not the model.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 0,
@@ -154,7 +154,7 @@
       "title": "Global Macro-F1 & Accuracy Over Time",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 6,
@@ -222,7 +222,7 @@
       "title": "Latest Per-Class F1 Score",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 16,
@@ -293,7 +293,7 @@
       "description": "Uses PromQL bottomk(10, ...) joined with subgroup recall and sample count to spot localized model degradation.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 0,
@@ -415,7 +415,7 @@
       "title": "Bottom 5 Subgroups \u2014 Macro-F1 Trend ($group_type)",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 12,

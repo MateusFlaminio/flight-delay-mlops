@@ -37,6 +37,9 @@ PREDICTION_COUNTER = Counter(
     "Total number of predictions made by the model",
     ["predicted_class", "mode"],
 )
+for _label in VALID_LABELS:
+    for _mode in ("live", "sandbox"):
+        PREDICTION_COUNTER.labels(predicted_class=_label, mode=_mode)
 
 MODEL_READY = Gauge(
     "flight_delay_model_ready",
@@ -127,7 +130,10 @@ async def lifespan(app: FastAPI):
         MODEL_READY.set(0)
         # Keep the service up so /health can report the problem; /classify returns 503.
         logger.exception("Could not load model from MLflow")
-    yield
+    try:
+        yield
+    finally:
+        MODEL_READY.set(0)
 
 
 app = FastAPI(

@@ -1,6 +1,7 @@
 """API related tests."""
 
 import json
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -43,6 +44,38 @@ def test_health_check_without_model_returns_503() -> None:
     response = client.get("/health")
     assert response.status_code == 503
     assert response.json()["model_loaded"] is False
+
+
+def test_metrics_exposes_readiness_and_prediction_modes() -> None:
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert "flight_delay_model_ready" in response.text
+    for mode in ("live", "sandbox"):
+        assert re.search(
+            rf'^flight_delay_predictions_total\{{[^}}]*mode="{mode}"[^}}]*\}}',
+            response.text,
+            re.MULTILINE,
+        )
+
+
+def test_model_ready_resets_after_lifespan_shutdown(monkeypatch) -> None:
+    monkeypatch.setattr("serving.app.load_model", lambda: (object(), "7"))
+    monkeypatch.setattr(app.state, "model", None, raising=False)
+    monkeypatch.setattr(app.state, "model_version", None, raising=False)
+
+    with TestClient(app) as lifespan_client:
+        assert re.search(
+            r"^flight_delay_model_ready\s+1(?:\.0)?$",
+            lifespan_client.get("/metrics").text,
+            re.MULTILINE,
+        )
+
+    assert re.search(
+        r"^flight_delay_model_ready\s+0(?:\.0)?$",
+        client.get("/metrics").text,
+        re.MULTILINE,
+    )
 
 
 def valid_flight_record() -> dict[str, object]:

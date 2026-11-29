@@ -36,7 +36,7 @@
         "type": "query",
         "datasource": {
           "type": "prometheus",
-          "uid": "${datasource}"
+          "uid": "prometheus"
         },
         "definition": "label_values(flight_feature_drift_statistic, feature)",
         "query": {
@@ -60,7 +60,7 @@
         "type": "query",
         "datasource": {
           "type": "prometheus",
-          "uid": "${datasource}"
+          "uid": "prometheus"
         },
         "definition": "label_values(flight_feature_drift_statistic, test)",
         "query": {
@@ -88,7 +88,7 @@
       "description": "Total number of (feature, test) pairs currently above their drift threshold.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 0,
@@ -143,7 +143,7 @@
       "title": "Max PSI (Categorical)",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 6,
@@ -197,7 +197,7 @@
       "title": "Max JS Divergence (Categorical)",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 12,
@@ -251,7 +251,7 @@
       "title": "Max KS Statistic (Numerical)",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 18,
@@ -306,7 +306,7 @@
       "description": "Historical view of when each feature crossed its statistical drift threshold.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 0,
@@ -366,7 +366,7 @@
       "title": "Categorical Drift \u2014 PSI (Threshold = 0.20)",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 0,
@@ -426,7 +426,7 @@
       "title": "Numerical Drift \u2014 KS Statistic (Threshold = 0.10)",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 12,
@@ -488,7 +488,7 @@
       "description": "Merges latest statistic and drifted flag per (feature, test) using Grafana transformations.",
       "datasource": {
         "type": "prometheus",
-        "uid": "${datasource}"
+        "uid": "prometheus"
       },
       "gridPos": {
         "x": 0,
