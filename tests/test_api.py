@@ -2,11 +2,14 @@
 
 import json
 import re
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+import serving.app as serving_app
 from serving.app import app
 from serving.schemas import BatchInferenceRequest
 
@@ -59,6 +62,55 @@ def test_metrics_exposes_readiness_and_prediction_modes() -> None:
         )
 
 
+def test_load_model_loads_resolved_version_once(monkeypatch) -> None:
+    model = object()
+    load_model = Mock(return_value=model)
+    run_metrics = {
+        "test_pred_share_on_time": 0.75,
+        "test_pred_share_moderate_delay": 0.2,
+        "test_pred_share_severe_delay": 0.05,
+    }
+    client = SimpleNamespace(
+        get_model_version_by_alias=lambda name, alias: SimpleNamespace(
+            version="7", run_id="run-1"
+        ),
+        get_run=lambda run_id: SimpleNamespace(
+            data=SimpleNamespace(metrics=run_metrics)
+        ),
+    )
+    monkeypatch.setattr(
+        serving_app,
+        "mlflow",
+        SimpleNamespace(
+            MlflowClient=lambda: client,
+            pyfunc=SimpleNamespace(load_model=load_model),
+        ),
+    )
+
+    loaded_model, version = serving_app.load_model()
+
+    assert loaded_model is model
+    assert version == "7"
+    load_model.assert_called_once_with("models:/flight_delay_model/7")
+    try:
+        shares = {
+            sample.labels["predicted_class"]: sample.value
+            for metric in serving_app.PREDICTION_REFERENCE_SHARE.collect()
+            for sample in metric.samples
+        }
+        assert {
+            label: shares[label]
+            for label in ("on_time", "moderate_delay", "severe_delay")
+        } == {
+            "on_time": 0.75,
+            "moderate_delay": 0.2,
+            "severe_delay": 0.05,
+        }
+    finally:
+        for label in ("on_time", "moderate_delay", "severe_delay"):
+            serving_app.PREDICTION_REFERENCE_SHARE.remove(label)
+
+
 def test_model_ready_resets_after_lifespan_shutdown(monkeypatch) -> None:
     monkeypatch.setattr("serving.app.load_model", lambda: (object(), "7"))
     monkeypatch.setattr(app.state, "model", None, raising=False)
@@ -94,7 +146,11 @@ def valid_flight_record() -> dict[str, object]:
 
 
 def test_valid_payload_parses_into_batch_inference_request() -> None:
-    payload = {"request_id": "test-request", "instances": [valid_flight_record()]}
+    payload = {
+        "request_id": "test-request",
+        "mode": "sandbox",
+        "instances": [valid_flight_record()],
+    }
     payload["instances"][0]["EXTRA_FIELD"] = "This field should be ignored"
 
     request = BatchInferenceRequest.model_validate(payload)
@@ -109,7 +165,13 @@ def test_missing_origin_raises_validation_error() -> None:
     del flight_record["ORIGIN"]
 
     with pytest.raises(ValidationError):
-        BatchInferenceRequest.model_validate({"instances": [flight_record]})
+        BatchInferenceRequest.model_validate(
+            {
+                "request_id": "test-request",
+                "mode": "sandbox",
+                "instances": [flight_record],
+            }
+        )
 
 
 def test_string_crs_departure_time_raises_validation_error() -> None:
@@ -117,7 +179,13 @@ def test_string_crs_departure_time_raises_validation_error() -> None:
     flight_record["CRS_DEP_TIME"] = "not-a-time"
 
     with pytest.raises(ValidationError):
-        BatchInferenceRequest.model_validate({"instances": [flight_record]})
+        BatchInferenceRequest.model_validate(
+            {
+                "request_id": "test-request",
+                "mode": "sandbox",
+                "instances": [flight_record],
+            }
+        )
 
 
 class FakeModel:

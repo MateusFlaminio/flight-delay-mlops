@@ -41,6 +41,12 @@ for _label in VALID_LABELS:
     for _mode in ("live", "sandbox"):
         PREDICTION_COUNTER.labels(predicted_class=_label, mode=_mode)
 
+PREDICTION_REFERENCE_SHARE = Gauge(
+    "flight_delay_prediction_reference_share",
+    "Reference predicted class share from the loaded model's MLflow evaluation run",
+    ["predicted_class"],
+)
+
 MODEL_READY = Gauge(
     "flight_delay_model_ready",
     "Whether the ML model is loaded and ready for inference (1=ready, 0=not ready)",
@@ -109,10 +115,24 @@ def load_model() -> tuple[Any, str]:
 
     # Resolve the alias to a fixed version first, so /health reports
     # the same model that /classify will use, even if the alias is moved in between.
-    version = mlflow.MlflowClient().get_model_version_by_alias(name, alias).version
-    uri = f"models:/{name}/{version}"
+    client = mlflow.MlflowClient()
+    mv = client.get_model_version_by_alias(name, alias)
+    uri = f"models:/{name}/{mv.version}"
     logger.info("Loading model %s (%s@%s)", uri, name, alias)
-    return mlflow.pyfunc.load_model(uri), str(version)
+    model = mlflow.pyfunc.load_model(uri)
+
+    # Populate reference predicted-class shares from the model's training run
+    run_metrics = client.get_run(mv.run_id).data.metrics if mv.run_id else {}
+    shares = {
+        label: float(run_metrics[f"test_pred_share_{label}"])
+        for label in VALID_LABELS
+        if f"test_pred_share_{label}" in run_metrics
+    }
+    if len(shares) == len(VALID_LABELS) and sum(shares.values()) > 0:
+        total = sum(shares.values())
+        for label, value in shares.items():
+            PREDICTION_REFERENCE_SHARE.labels(predicted_class=label).set(value / total)
+    return model, str(mv.version)
 
 
 @asynccontextmanager

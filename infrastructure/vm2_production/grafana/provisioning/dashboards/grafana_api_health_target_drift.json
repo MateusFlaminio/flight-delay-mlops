@@ -21,17 +21,6 @@
   "templating": {
     "list": [
       {
-        "name": "datasource",
-        "label": "Prometheus",
-        "type": "datasource",
-        "query": "prometheus",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1
-      },
-      {
         "name": "mode",
         "label": "Mode",
         "type": "custom",
@@ -775,7 +764,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "flight_delay_prediction_distribution_psi",
+          "expr": "flight_delay_prediction_distribution_psi{mode=\"$mode\"}",
           "legendFormat": "PSI"
         }
       ],
