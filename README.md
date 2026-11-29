@@ -119,6 +119,8 @@ cd infrastructure/vm1_tracking
 cp .env.example .env
 # Edit .env and set a strong POSTGRES_PASSWORD.
 docker compose up -d --build
+# To start-up the dvc worker do
+docker compose --profile jobs build dvc-worker
 ```
 
 The `POSTGRES_DB` value must be the same database name used by both services. Check the deployment with:
@@ -133,3 +135,19 @@ MLflow is available at `http://<VM1_IP>:5000`. Configure training jobs and VM2 w
 ```bash
 MLFLOW_TRACKING_URI=http://<VM1_IP>:5000
 ```
+
+### VM2: Production and Monitoring
+
+For manual deployments, configure the production stack environment variables before
+starting Docker Compose:
+
+```bash
+cd infrastructure/vm2_production
+cp .env.example .env
+# Edit .env and set the VM1 address and a strong GF_SECURITY_ADMIN_PASSWORD.
+docker compose up -d
+```
+
+The continuous deployment workflow provides these values directly through the
+`GF_SECURITY_ADMIN_USER` repository variable and
+`GF_SECURITY_ADMIN_PASSWORD` repository secret.

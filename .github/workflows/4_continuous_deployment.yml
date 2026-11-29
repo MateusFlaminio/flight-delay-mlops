@@ -14,6 +14,8 @@ env:
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+  GF_SECURITY_ADMIN_USER: ${{ vars.GF_SECURITY_ADMIN_USER }}
+  GF_SECURITY_ADMIN_PASSWORD: ${{ secrets.GF_SECURITY_ADMIN_PASSWORD }}
 
 permissions:
   contents: read
@@ -63,11 +65,11 @@ jobs:
       - name: Verify Live Service Health
         run: |
           # /health returns 503 until the model is loaded from MLflow
-          curl -f --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8000/health || (echo "Production health check failed!" && exit 1)
+          curl -f --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8080/health || (echo "Production health check failed!" && exit 1)
           echo "Verifying /classify inference..."
-          curl -f -X POST http://localhost:8000/classify \
+          curl -f -X POST http://localhost:8080/classify \
             -H "Content-Type: application/json" \
-                     -d '{"instances": [{
+            -d '{"request_id":"${{ github.run_id }}-${{ github.run_attempt }}-production","mode":"live","instances": [{
            "DAY_OF_WEEK": 1,
            "FL_DATE": "2024-01-15",
            "OP_UNIQUE_CARRIER": "AA",
