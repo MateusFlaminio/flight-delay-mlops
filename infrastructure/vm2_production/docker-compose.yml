@@ -7,13 +7,18 @@ services:
     container_name: flight-delay-api
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "8080:8000"
     environment:
       - API_HOST=0.0.0.0
       - API_PORT=8000
       - MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI}
       - MLFLOW_MODEL_NAME=${MLFLOW_MODEL_NAME}
       - MODEL_ALIAS=production
+      - REQUEST_LOG_DIR=/data/request_logs
+      - INFERENCE_LOG_DIR=/app/data/inference
+    volumes:
+      - request_logs:/data/request_logs
+      - ../../data/inference:/app/data/inference
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s
@@ -68,3 +73,4 @@ networks:
 volumes:
   prometheus_data:
   grafana_data:
+  request_logs:

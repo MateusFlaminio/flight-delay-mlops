@@ -173,7 +173,11 @@ def test_api_serves_the_production_model_from_mlflow(
     with TestClient(app) as client:  # "with" runs startup, which loads the model
         health = client.get("/health")
         response = client.post(
-            "/classify", json={"instances": rows.to_dict(orient="records")}
+            "/classify",
+            json={
+                "request_id": "production-model-request",
+                "instances": rows.to_dict(orient="records"),
+            },
         )
     app.state.model = None
 

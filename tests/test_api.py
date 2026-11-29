@@ -1,5 +1,7 @@
 """API related tests."""
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -8,6 +10,21 @@ from serving.app import app
 from serving.schemas import BatchInferenceRequest
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def request_log_dir(tmp_path, monkeypatch):
+    """Keep request logs out of the repo; tests read them from here."""
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("INFERENCE_LOG_DIR", str(tmp_path))
+    return tmp_path
+
+
+def read_logged_lines(directory) -> list[dict]:
+    lines = []
+    for path in sorted(directory.glob("requests-*.jsonl")):
+        lines += [json.loads(line) for line in path.read_text().splitlines()]
+    return lines
 
 
 def test_health_check_with_model_is_healthy() -> None:
@@ -44,7 +61,7 @@ def valid_flight_record() -> dict[str, object]:
 
 
 def test_valid_payload_parses_into_batch_inference_request() -> None:
-    payload = {"instances": [valid_flight_record()]}
+    payload = {"request_id": "test-request", "instances": [valid_flight_record()]}
     payload["instances"][0]["EXTRA_FIELD"] = "This field should be ignored"
 
     request = BatchInferenceRequest.model_validate(payload)
@@ -88,8 +105,64 @@ def post_classify(model: object, payload: dict[str, object]):
         app.state.model = None
 
 
+def test_labels_accepts_valid_payload(request_log_dir) -> None:
+    payload = {
+        "request_id": "labels-request",
+        "labels": ["on_time", "severe_delay"],
+        "outcomes": [{"flight_id": "flight-1"}],
+    }
+
+    response = client.post("/labels", json=payload)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "received", "accepted": 2}
+    lines = [
+        json.loads(line)
+        for line in (request_log_dir / "active_labels.jsonl").read_text().splitlines()
+    ]
+    assert lines[0]["request_id"] == "labels-request"
+    assert lines[0]["labels"] == payload["labels"]
+    assert lines[0]["outcomes"] == payload["outcomes"]
+
+
+@pytest.mark.parametrize("mode", ["sandbox", "live"])
+def test_labels_log_mode_tag(request_log_dir, mode: str) -> None:
+    response = client.post(
+        "/labels",
+        json={
+            "request_id": "labels-request",
+            "mode": mode,
+            "labels": ["moderate_delay"],
+        },
+    )
+
+    lines = [
+        json.loads(line)
+        for line in (request_log_dir / "active_labels.jsonl").read_text().splitlines()
+    ]
+    assert response.status_code == 200
+    assert lines[0]["mode"] == mode
+
+
+def test_labels_write_failure_returns_500(request_log_dir, monkeypatch) -> None:
+    blocker = request_log_dir / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setenv("INFERENCE_LOG_DIR", str(blocker))
+
+    response = client.post(
+        "/labels",
+        json={"request_id": "labels-request", "labels": ["on_time"]},
+    )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to persist labels"
+
+
 def test_classify_returns_labels_in_input_order() -> None:
-    payload = {"instances": [valid_flight_record() for _ in range(3)]}
+    payload = {
+        "request_id": "classify-request",
+        "instances": [valid_flight_record() for _ in range(3)],
+    }
 
     response = post_classify(FakeModel([3, 1, 2]), payload)
 
@@ -100,7 +173,7 @@ def test_classify_returns_labels_in_input_order() -> None:
 
 
 def test_classify_accepts_string_labels_from_model() -> None:
-    payload = {"instances": [valid_flight_record()]}
+    payload = {"request_id": "classify-request", "instances": [valid_flight_record()]}
 
     response = post_classify(FakeModel(["moderate_delay"]), payload)
 
@@ -108,7 +181,9 @@ def test_classify_accepts_string_labels_from_model() -> None:
 
 
 def test_classify_empty_batch_returns_empty_list() -> None:
-    response = post_classify(FakeModel([]), {"instances": []})
+    response = post_classify(
+        FakeModel([]), {"request_id": "classify-request", "instances": []}
+    )
 
     assert response.status_code == 200
     assert response.json() == {"classifications": []}
@@ -118,7 +193,9 @@ def test_classify_malformed_payload_returns_422() -> None:
     record = valid_flight_record()
     del record["ORIGIN"]
 
-    response = post_classify(FakeModel([1]), {"instances": [record]})
+    response = post_classify(
+        FakeModel([1]), {"request_id": "classify-request", "instances": [record]}
+    )
 
     assert response.status_code == 422
 
@@ -131,18 +208,69 @@ def test_classify_invalid_flight_fields_return_422(field: str, value: object) ->
     record = valid_flight_record()
     record[field] = value
 
-    response = post_classify(FakeModel([1]), {"instances": [record]})
+    response = post_classify(
+        FakeModel([1]), {"request_id": "classify-request", "instances": [record]}
+    )
 
     assert response.status_code == 422
 
 
 def test_classify_without_model_returns_503() -> None:
-    response = post_classify(None, {"instances": [valid_flight_record()]})
+    response = post_classify(
+        None, {"request_id": "classify-request", "instances": [valid_flight_record()]}
+    )
 
     assert response.status_code == 503
 
 
 def test_classify_unexpected_model_output_returns_500() -> None:
-    response = post_classify(FakeModel([42]), {"instances": [valid_flight_record()]})
+    response = post_classify(
+        FakeModel([42]),
+        {"request_id": "classify-request", "instances": [valid_flight_record()]},
+    )
 
     assert response.status_code == 500
+
+
+def test_classify_logs_one_line_per_flight(request_log_dir) -> None:
+    payload = {
+        "request_id": "classify-request",
+        "mode": "sandbox",
+        "instances": [valid_flight_record() for _ in range(2)],
+    }
+
+    response = post_classify(FakeModel([3, 1]), payload)
+
+    lines = read_logged_lines(request_log_dir)
+    assert response.status_code == 200
+    assert [line["prediction"] for line in lines] == ["severe_delay", "on_time"]
+    assert [line["row_index"] for line in lines] == [0, 1]
+    assert {line["request_id"] for line in lines} == {response.headers["X-Request-ID"]}
+    assert {line["mode"] for line in lines} == {"sandbox"}
+    assert lines[0]["ORIGIN"] == "JFK"
+
+
+def test_classify_still_answers_when_logging_fails(
+    request_log_dir, monkeypatch
+) -> None:
+    # A file where the log directory should be makes every write fail
+    blocker = request_log_dir / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(blocker))
+
+    response = post_classify(
+        FakeModel([1]),
+        {"request_id": "classify-request", "instances": [valid_flight_record()]},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"classifications": ["on_time"]}
+
+
+@pytest.mark.parametrize("model", [None, FakeModel([42])])
+def test_failed_classify_writes_no_log(request_log_dir, model) -> None:
+    post_classify(
+        model, {"request_id": "classify-request", "instances": [valid_flight_record()]}
+    )
+
+    assert read_logged_lines(request_log_dir) == []

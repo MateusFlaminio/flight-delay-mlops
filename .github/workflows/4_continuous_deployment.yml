@@ -65,11 +65,11 @@ jobs:
       - name: Verify Live Service Health
         run: |
           # /health returns 503 until the model is loaded from MLflow
-          curl -f --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8000/health || (echo "Production health check failed!" && exit 1)
+          curl -f --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8080/health || (echo "Production health check failed!" && exit 1)
           echo "Verifying /classify inference..."
-          curl -f -X POST http://localhost:8000/classify \
+          curl -f -X POST http://localhost:8080/classify \
             -H "Content-Type: application/json" \
-                     -d '{"instances": [{
+            -d '{"request_id":"${{ github.run_id }}-${{ github.run_attempt }}-production","mode":"live","instances": [{
            "DAY_OF_WEEK": 1,
            "FL_DATE": "2024-01-15",
            "OP_UNIQUE_CARRIER": "AA",
