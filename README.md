@@ -1,183 +1,207 @@
 # Flight Delay MLOps Pipeline
 
-Group 10
+End-to-end MLOps system that predicts the **arrival delay severity** of US domestic
+flights (BTS On-Time Performance data, 2022–2023) from information available before
+scheduled departure. Each flight is classified as:
+
+| Class            | Arrival delay      |
+| ---------------- | ------------------ |
+| `on_time`        | < 15 min           |
+| `moderate_delay` | 15 – 59 min        |
+| `severe_delay`   | ≥ 60 min           |
+
+The project covers data versioning (DVC), experiment tracking and model registry
+(MLflow), CI/CD with GitHub Actions and Docker, a FastAPI batch inference service,
+and production monitoring with Prometheus/Grafana. See
+[`docs/project_statement.md`](docs/project_statement.md) for the assignment and
+[`docs/architecture.md`](docs/architecture.md) for how everything fits together.
+
+**Group 10 - Pastel de Data**
 - Daniel Nunes
 - José Moura
 - Mateus Flamínio
 - Ulisses Rodrigues
 
-### Prerequisites
-- uv (targeting Python 3.14)
-- Docker
+---
 
-### Install Dependencies
-Install all project and development dependencies into a virtual environment:
+## Repository layout
+
+| Path | Contents |
+| ---- | -------- |
+| `src/data/` | `preprocess.py` (raw CSV → clean Parquet + label), `split.py` (chronological splits) |
+| `src/features/` | `build_features.py` - `FlightFeatures` sklearn transformer |
+| `src/models/` | `train.py` (training, quality gate, MLflow logging), `registry.py` (staging/production aliases) |
+| `src/monitoring/` | `drift_detection.py` (PSI / JS / KS), `evaluation.py` (delayed-label scoring per round) |
+| `serving/` | FastAPI app (`app.py`), request schemas, per-flight request log, Dockerfile |
+| `training/` | Training container (Dockerfile + entrypoint: `dvc pull` → `dvc repro` → train) |
+| `infrastructure/vm1_tracking/` | MLflow + PostgreSQL compose stack, DVC worker, ingest/join scripts |
+| `infrastructure/vm2_production/` | Serving API + Prometheus + Grafana compose stack, dashboards, setup script |
+| `.github/workflows/` | CI → Delivery → Staging → Deployment pipelines |
+| `notebooks/` | EDA and feature visualisation |
+| `tests/` | pytest suite (runs with a temporary local MLflow, no VM needed) |
+| `docs/` | Project statement, architecture, improvements backlog, API and data notes |
+
+---
+
+## Quickstart
+
+**Prerequisites:** [uv](https://docs.astral.sh/uv/) (Python 3.14), Docker, DVC credentials for the R2 remote.
+
 ```bash
-uv sync
+uv sync                          # project + dev dependencies (uv sync --no-dev for runtime only)
+uv run pre-commit install        # Ruff format + lint on every commit
+cp .env.example .env             # optional: MLFLOW_TRACKING_URI, experiment and model names
 ```
 
-To sync without development dependencies:
+Configure DVC credentials once (written to the git-ignored `.dvc/config.local`):
+
 ```bash
-uv sync --no-dev
+uv run dvc remote modify --local r2_remote access_key_id <ACCESS_KEY_ID>
+uv run dvc remote modify --local r2_remote secret_access_key <SECRET_ACCESS_KEY>
+uv run dvc pull                  # data/raw/bts_22_23.csv + processed outputs
+uv run dvc repro                 # preprocess -> build_features (only reruns what changed)
 ```
 
-Install the Git hooks after syncing dependencies:
+Register a Jupyter kernel for the notebooks:
+
 ```bash
-uv run pre-commit install
+uv run ipython kernel install --user --name=flight-delay-mlops
 ```
 
-The hooks format staged Python files with Ruff and apply safe Ruff lint fixes before each commit. To run them manually:
-```bash
-uv run pre-commit run --all-files
-```
+---
 
-### Run Commands
-- **Linting and code quality:**
-  ```bash
-  uv run ruff check .
-  ```
-- **Running tests:**
-  ```bash
-  uv run pytest
-  ```
-- **Start inference API:**
-  ```bash
-  uv run uvicorn serving.app:app --reload --host 0.0.0.0 --port 8000
-  ```
-- **Jupyter Notebook Kernel:**
-  ```bash
-  uv run ipython kernel install --user --name=flight-delay-mlops
-  ```
+## Common commands
 
-### Data & Features
-1. **Get the clean dataset** (tracked by DVC, made by the `preprocess` stage):
-   ```bash
-   dvc pull   # -> data/processed/flights_clean.parquet
-   ```
-2. **Build features** (all-numeric, no leakage columns). `FL_DATE` may be ISO (`2022-01-03`) or raw BTS (`1/3/2022 12:00:00 AM`) ->> invalid dates raise an error.
-   ```bash
-   uv run dvc repro            # both stages: raw csv -> flights_clean.parquet -> features
-   # or only this step: 
-   uv run python src/features/build_features.py
+| Task | Command |
+| ---- | ------- |
+| Lint / format check (as CI) | `uv run ruff check . && uv run ruff format --check .` |
+| Run all hooks | `uv run pre-commit run --all-files` |
+| Tests | `uv run pytest` (single: `uv run pytest tests/test_api.py::test_name`) |
+| Show chronological splits | `uv run python src/data/split.py` |
+| Train, log and register | `uv run python -m src.models.train` |
+| Quick training run | `uv run python -m src.models.train --sample-frac 0.05` |
+| Train and mark `@staging` / `@production` | `... train --stage` / `... train --promote` |
+| Promote or roll back a version | `uv run python -m src.models.registry <version>` |
+| Promote the staging candidate | `uv run python -m src.models.registry --from-alias staging` |
+| Serve locally | `uv run uvicorn serving.app:app --reload --host 0.0.0.0 --port 8000` |
 
-   # -> data/processed/features.parquet        features + FL_DATE + ARR_DELAY_CLASS
-   # -> data/processed/feature_builder.joblib  fitted FlightFeatures (reuse for new flights on inference)
-   ```
-
-`FlightFeatures` (in `src/features/build_features.py`) is a scikit-learn transformer, so it can be the first step of the model pipeline:
-```python
-Pipeline([("features", FlightFeatures()), ("model", SomeClassifier())])
-```
-**Chronological splits** (`src/data/split.py`): split the *clean flights* by calendar month, never shuffled, and keep `FlightFeatures` inside the pipeline so it is fit on the training part only:
-```python
-from src.data.split import MonthlySplit, holdout_split
-
-train, test = holdout_split(flights, test_months=1)  # last month = final test
-cv = MonthlySplit(n_splits=3)  # train Jan-Feb|val Mar, Jan-Mar|Apr, Jan-Apr|May
-cross_val_score(pipeline, train, train["ARR_DELAY_CLASS"], cv=cv, scoring="f1_macro")
-```
-`uv run python src/data/split.py` prints the months and row counts of each split.
+Training reads `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_NAME` and `MLFLOW_MODEL_NAME`
+from the environment or `.env` (falls back to a local `./mlflow.db`). A model is only
+registered if it passes the quality gate (macro-F1 ≥ `MIN_F1_MACRO`, default 0.33, and
+every class ≥ 1 % of test predictions).
 
 ### Feature drift detection
 
-Compare an incoming CSV or Parquet batch, a single JSONL file, or a directory
-containing `requests-*.jsonl` files with the 2022-2023 reference data using PSI
-and Jensen-Shannon divergence for categorical features and a two-sample KS test
-for numeric features:
+Compares a batch (CSV, Parquet, a JSONL file, or a directory of `requests-*.jsonl`
+request logs) with the 2022–2023 reference data: PSI and Jensen-Shannon divergence
+for categorical features, two-sample KS for numeric features.
 
 ```bash
-uv run python -m src.monitoring.drift_detection \
-  --current data/monitoring/recent_traffic.parquet
+uv run python -m src.monitoring.drift_detection --current data/monitoring/request_logs/
+uv run python -m src.monitoring.drift_detection --current batch.parquet --output drift.json
+uv run python -m src.monitoring.drift_detection --save-reference-sample reference.parquet
 ```
 
-For a directory of JSONL request logs, pass the directory as `--current`:
+Defaults: PSI ≥ 0.2, JS ≥ 0.1, KS p < 0.05 **and** statistic ≥ 0.1 are flagged as
+drift. Sandbox rows are excluded unless `--include-sandbox` is passed. Other flags:
+`--categorical`, `--numerical`, `--psi-top-k` (default 25, rest grouped into `OTHER`),
+`--reference`, threshold overrides.
+
+### Delayed-label evaluation
+
+Once a round's ground truth is released, score the predictions the API logged:
 
 ```bash
-uv run python -m src.monitoring.drift_detection \
-  --current data/monitoring/request_logs/
+uv run python -m src.monitoring.evaluation --round-id 3 --labels labels_round3.parquet \
+  --log-dir request_logs --output-metrics metrics.json --output-joined joined.parquet
 ```
 
-Only files matching `requests-*.jsonl` in that directory are read.
+Logs one MLflow run per serving model version to the `production_monitoring`
+experiment (macro-F1, accuracy, per-class F1, confusion matrix, label coverage).
 
-The command prints one result per test and feature. PSI values at least `0.2`,
-Jensen-Shannon divergence values at least `0.1`, and KS p-values below `0.05`
-are marked as drifted. JS divergence is symmetric and bounded between 0 and 1,
-which complements PSI's sensitivity to relative category changes. Use
-`--psi-top-k` to change the default 25 reference categories retained for PSI;
-all other categories are grouped into `OTHER`. Use
-`--output path/to/results.csv` to save the report, or pass `--categorical` and
-`--numerical` to select columns.
+---
 
-Notebooks: `01_eda_and_features.ipynb` (raw EDA), `02_features_visualization.ipynb` (features vs delay class).
+## Inference API
 
-### DVC Quick Guide
-
-To set up DVC locally, run the following commands. This generates a `.dvc/config.local` file containing your local credentials, which should not be committed to Git:
+| Endpoint | Description |
+| -------- | ----------- |
+| `GET /health` | 200 when the model is loaded, 503 otherwise; reports model URI and version |
+| `POST /classify` | Batch inference; returns one class per instance, in input order |
+| `POST /labels` | Receives delayed ground-truth labels for a `request_id` |
+| `GET /metrics` | Prometheus metrics |
 
 ```bash
-dvc remote modify --local r2_remote access_key_id ACCESS_KEY_ID
-dvc remote modify --local r2_remote secret_access_key SECRET_ACCESS_KEY
+curl -X POST http://localhost:8000/classify -H "Content-Type: application/json" -d '{
+  "request_id": "demo-1",
+  "mode": "sandbox",
+  "instances": [{
+    "DAY_OF_WEEK": 1, "FL_DATE": "2024-01-15", "OP_UNIQUE_CARRIER": "AA",
+    "ORIGIN": "JFK", "ORIGIN_CITY_NAME": "New York, NY",
+    "DEST": "LAX", "DEST_CITY_NAME": "Los Angeles, CA",
+    "CRS_DEP_TIME": 800, "CRS_ARR_TIME": 1100, "DISTANCE": 2475.0
+  }]
+}'
+# {"classifications": ["on_time"]}
 ```
 
-* **Pull the dataset:**
-```bash
-dvc pull
-```
+`mode` is `live` (default) or `sandbox`; sandbox traffic is excluded from monitoring.
+Invalid payloads return 422. Request log format: [`docs/api_reference.md`](docs/api_reference.md).
 
-* **Push a new dataset version:**
-```bash
-dvc push
-```
+---
 
-* **Run the pipeline:**
-```bash
-dvc repro
-```
+## CI/CD
 
+| Workflow | Trigger | Runner | What it does |
+| -------- | ------- | ------ | ------------ |
+| `1_continuous_integration.yml` | push / PR to `main`, `dev` | GitHub-hosted | Ruff, pytest, build + push `training` and `serving` images tagged `:<sha>` |
+| `2_continuous_delivery.yml` | after 1 succeeds | `[self-hosted, VM1]` | Train in the training container, register, set `@staging`, smoke-test serving, push `serving:staging` |
+| `3_continuous_staging.yml` | after 2 succeeds | `[self-hosted, VM1]` | Re-test serving with the staging model; **on `main` only** promote `@staging` → `@production` |
+| `4_continuous_deployment.yml` | after 3 succeeds on `main` | `[self-hosted, VM2]` | Tag `serving:production`, redeploy `serving-api` on VM2, health + inference checks |
 
-* **Modify the pipeline:** Update the definitions directly in `dvc.yaml`.
-* **Version control:** Always commit changes to `.dvc/config`, `dvc.yaml`, and `dvc.lock` to Git.
+Pushes to `dev` are fully tested but never change production. Required repository
+configuration:
 
+- **Variables:** `REGISTRY`, `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_NAME`, `MLFLOW_MODEL_NAME`, `GF_SECURITY_ADMIN_USER`
+- **Secrets:** `DVC_ACCESS_KEY_ID`, `DVC_SECRET_ACCESS_KEY`, `GF_SECURITY_ADMIN_PASSWORD`
 
-### VM1: MLflow Tracking
-VM1 hosts the MLflow tracking server, Model Registry, PostgreSQL database, and MLflow artifacts.
+---
 
-How to configure and start the services:
+## Deployment
+
+### VM1 - MLflow tracking and data versioning
 
 ```bash
 cd infrastructure/vm1_tracking
-cp .env.example .env
-# Edit .env and set a strong POSTGRES_PASSWORD.
-docker compose up -d --build
-# To start-up the dvc worker do
+cp .env.example .env              # set a strong POSTGRES_PASSWORD and the DVC keys
+docker compose up -d --build      # postgres + mlflow on port 5000
 docker compose --profile jobs build dvc-worker
-```
-
-The `POSTGRES_DB` value must be the same database name used by both services. Check the deployment with:
-
-```bash
-docker ps
 curl http://localhost:5000/version
 ```
 
-MLflow is available at `http://<VM1_IP>:5000`. Configure training jobs and VM2 with:
+Clients use `MLFLOW_TRACKING_URI=http://<VM1_IP>:5000`. To pull inference logs from VM2
+and version joined data with DVC, run `bash scripts/dvc_setup.sh <vm2_user> <vm2_ip> <vm2_ready_dir>`
+(sets up SSH and the cron jobs; see [`docs/dvc_live.md`](docs/dvc_live.md)).
 
-```bash
-MLFLOW_TRACKING_URI=http://<VM1_IP>:5000
-```
-
-### VM2: Production and Monitoring
-
-For manual deployments, configure the production stack environment variables before
-starting Docker Compose:
+### VM2 - Production serving and monitoring
 
 ```bash
 cd infrastructure/vm2_production
-cp .env.example .env
-# Edit .env and set the VM1 address and a strong GF_SECURITY_ADMIN_PASSWORD.
+cp .env.example .env              # VM1 address, image repository, Grafana admin password
 docker compose up -d
+bash scripts/vm2_setup.sh         # one-time: inference log folder + hourly rotation cron
 ```
 
-The continuous deployment workflow provides these values directly through the
-`GF_SECURITY_ADMIN_USER` repository variable and
-`GF_SECURITY_ADMIN_PASSWORD` repository secret.
+The CD workflow redeploys only `serving-api`. Ports: API `8080`, Prometheus `9090`,
+Grafana `3000` (dashboards are provisioned from `grafana/provisioning/`).
+
+---
+
+## Documentation
+
+- [Project statement](docs/project_statement.md) - assignment and grading
+- [Architecture](docs/architecture.md) - components, data flow, CI/CD, monitoring
+- [Improvements backlog](docs/improvements.md) - known gaps, bugs and next steps
+- [API reference](docs/api_reference.md) - request log format
+- [Live inference data tracking](docs/dvc_live.md) - VM2 → VM1 log ingestion with DVC
+- [Dataset versioning](docs/dataset_versioning.md) - raw and processed dataset notes
+- [Work plan](docs/work_plan/) - weekly team plan
