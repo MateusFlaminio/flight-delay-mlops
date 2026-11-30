@@ -1,0 +1,29 @@
+groups:
+  - name: flight_delay_prediction_drift
+    interval: 15s
+    rules:
+      - record: flight_delay:prediction_share:15m
+        expr: |
+          sum by (predicted_class, mode) (increase(flight_delay_predictions_total{job="serving-api"}[15m]))
+          / ignoring(predicted_class) group_left
+          sum by (mode) (increase(flight_delay_predictions_total{job="serving-api"}[15m]))
+
+      - record: flight_delay_prediction_distribution_psi
+        expr: |
+          clamp_min(
+            sum by (mode) (
+              (
+                clamp_min(flight_delay:prediction_share:15m, 1e-6)
+                - on(predicted_class) group_left
+                clamp_min(max by (predicted_class) (flight_delay_prediction_reference_share{job="serving-api"}), 1e-6)
+              )
+              * ln(
+                clamp_min(flight_delay:prediction_share:15m, 1e-6)
+                / on(predicted_class) group_left
+                clamp_min(max by (predicted_class) (flight_delay_prediction_reference_share{job="serving-api"}), 1e-6)
+              )
+            ),
+            0
+          )
+          and
+          (sum by (mode) (increase(flight_delay_predictions_total{job="serving-api"}[15m])) >= 30)

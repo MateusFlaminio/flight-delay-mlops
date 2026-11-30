@@ -51,7 +51,7 @@ services:
   dvc-worker:
     build:
       context: .
-      dockerfile: Dockerfile.dvc
+      dockerfile: Dockerfile.dvc-worker
     profiles: ["jobs"]
     entrypoint: []                       # so `run ... sh script.sh` isn't hijacked by the image's entrypoint
     user: "1001:1001"
