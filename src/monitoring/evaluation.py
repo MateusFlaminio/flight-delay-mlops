@@ -4,7 +4,8 @@ The API logs every flight it classifies (serving/request_log.py -> requests-YYYY
 The ground-truth labels for a round are released after predictions are done.
 This module matches the two and scores the model on the live flights it actually served.
 
-Flow for one round (evaluate_round does all of it):
+Flow for one round (evaluate_round does all of it; evaluate_joined_round does
+everything after the join, for label sources that are already matched to predictions):
     load_request_logs(log_dir)
         -> every logged live prediction, one row per flight
     join_predictions_with_ground_truth(predictions, ground_truth, round_id)
@@ -16,16 +17,23 @@ Flow for one round (evaluate_round does all of it):
     compute_round_metrics(y_true, y_pred)
         -> Macro-F1 (main score), accuracy, per-class F1, class counts and the
            confusion matrix over on_time / moderate_delay / severe_delay
-    log_round_metrics(metrics, round_id, model_version)
+    compute_subgroup_metrics(joined, min_samples)
+        -> the same scores per airline (OP_UNIQUE_CARRIER) and per origin
+           airport (ORIGIN), plus macro and per-class recall; groups smaller than
+           min_samples are skipped because their scores are too noisy
+    log_round_metrics(metrics, round_id, model_version, subgroups)
         -> one MLflow run per model version that served the round, in the
            "production_monitoring" experiment, tagged with round_id and
-           model_version; the confusion matrix is saved as a JSON artifact.
+           model_version; the confusion matrix and the subgroup table are
+           saved as JSON artifacts, and the worst subgroup Macro-F1 per group
+           type is logged as a metric.
            label_coverage (share of released labels that were scored) is
            logged too: a low value means the join is broken, not the model.
 
 Usage, after a round's labels are ingested:
     python -m src.monitoring.evaluation --round-id 3 --labels <labels.parquet|csv>
         [--log-dir request_logs] [--label-column ARR_DELAY_CLASS]
+        [--output-metrics metrics.json] [--min-subgroup-samples 30]
 MLFLOW_TRACKING_URI decides where the runs go.
 """
 
@@ -40,7 +48,7 @@ from typing import Any
 import mlflow
 import numpy as np
 import pandas as pd
-from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, recall_score
 
 from src.data.preprocess import TARGET_COLUMN, parse_flight_dates
 
@@ -56,6 +64,12 @@ JOIN_KEYS = [
     "DEST",
     "CRS_DEP_TIME",
 ]
+
+# Subgroups monitored for localized degradation: group_type -> column in the joined rows.
+# The keys are what a metrics exporter publishes as the group_type label.
+SUBGROUP_COLUMNS = {"airline": "OP_UNIQUE_CARRIER", "origin": "ORIGIN"}
+# Below this many labelled flights a group's scores are too noisy to act on
+DEFAULT_MIN_SUBGROUP_SAMPLES = 30
 
 
 def _filter_live_rows(df: pd.DataFrame) -> pd.DataFrame:
@@ -129,8 +143,97 @@ def compute_round_metrics(y_true, y_pred) -> dict:
     }
 
 
-def log_round_metrics(metrics: dict, round_id: str, model_version: str) -> str:
-    """Log one round's metrics to MLflow as its own run and return the run ID."""
+def compute_subgroup_metrics(
+    joined: pd.DataFrame, *, min_samples: int = DEFAULT_MIN_SUBGROUP_SAMPLES
+) -> list[dict]:
+    """Score each airline and origin airport with at least ``min_samples`` flights.
+
+    ``joined`` needs ``y_true``, ``y_pred`` and the SUBGROUP_COLUMNS. Returns one
+    record per group, sorted by (group_type, group_value):
+        {"group_type", "group_value", "n_samples", "f1_macro", "accuracy",
+         "recall_macro", "recall": {class: recall}}
+    Keys match the Prometheus labels/metrics a future exporter publishes
+    (flight_subgroup_*{group_type, group_value}); recall_macro is the scalar
+    recall dashboard 3 shows, the per-class dict is kept for detailed analysis.
+    Macro-F1 follows compute_round_metrics (absent classes are excluded); the
+    recall of a class with no true flights in the group is NaN and is left out
+    of recall_macro.
+    """
+    if min_samples < 1:
+        raise ValueError("min_samples must be at least one")
+
+    records: list[dict] = []
+    for group_type, column in SUBGROUP_COLUMNS.items():
+        if column not in joined.columns:
+            raise ValueError(f"Missing subgroup column {column!r}")
+        for group, rows in joined.groupby(column, sort=True):
+            if len(rows) < min_samples:
+                continue
+            metrics = compute_round_metrics(rows["y_true"], rows["y_pred"])
+            recall_args = {"labels": LABELS, "zero_division": np.nan}
+            recall = recall_score(
+                rows["y_true"], rows["y_pred"], average=None, **recall_args
+            )
+            recall_macro = recall_score(
+                rows["y_true"], rows["y_pred"], average="macro", **recall_args
+            )
+            records.append(
+                {
+                    "group_type": group_type,
+                    "group_value": str(group),
+                    "n_samples": metrics["n_samples"],
+                    "f1_macro": metrics["f1_macro"],
+                    "accuracy": metrics["accuracy"],
+                    "recall_macro": float(recall_macro),
+                    "recall": {
+                        label: float(value)
+                        for label, value in zip(LABELS, recall, strict=True)
+                    },
+                }
+            )
+    return records
+
+
+def _subgroup_summary(subgroups: list[dict]) -> dict[str, float]:
+    """Number of scored groups and worst Macro-F1 per group type (for MLflow)."""
+    summary: dict[str, float] = {}
+    for group_type in SUBGROUP_COLUMNS:
+        scores = [s["f1_macro"] for s in subgroups if s["group_type"] == group_type]
+        summary[f"subgroup_{group_type}_count"] = len(scores)
+        valid = [score for score in scores if not math.isnan(score)]
+        if valid:
+            summary[f"subgroup_{group_type}_f1_macro_min"] = min(valid)
+    return summary
+
+
+def _json_safe(value: Any) -> Any:
+    """Recursively make values strict-JSON safe.
+
+    NaN and +/-inf become None (json.dumps(allow_nan=False) rejects them) and
+    NumPy scalars become plain Python numbers.
+    """
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (float, np.floating)):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, np.integer):
+        return int(value)
+    return value
+
+
+def log_round_metrics(
+    metrics: dict,
+    round_id: str,
+    model_version: str,
+    subgroups: list[dict] | None = None,
+) -> str:
+    """Log one round's metrics to MLflow as its own run and return the run ID.
+
+    When ``subgroups`` is given, the full table is saved as a JSON artifact and
+    the subgroup count and worst Macro-F1 per group type are logged as metrics.
+    """
     mlflow.set_experiment(MONITORING_EXPERIMENT_NAME)
     with mlflow.start_run(run_name=f"round_{round_id}") as run:
         mlflow.set_tags(
@@ -141,6 +244,12 @@ def log_round_metrics(metrics: dict, round_id: str, model_version: str) -> str:
             for key, value in metrics.items()
             if isinstance(value, (int, float)) and not math.isnan(value)
         }
+        if subgroups is not None:
+            numeric.update(_subgroup_summary(subgroups))
+            mlflow.log_dict(
+                {"subgroups": _json_safe(subgroups)},
+                f"subgroups_round_{round_id}.json",
+            )
         mlflow.log_metrics(numeric)
         mlflow.log_dict(
             {"labels": LABELS, "confusion_matrix": metrics["confusion_matrix"]},
@@ -155,21 +264,34 @@ def write_round_metrics(
     label_coverage: float,
     metrics_by_version: dict[str, dict],
     run_ids: dict[str, str],
+    subgroups_by_version: dict[str, list[dict]] | None = None,
+    min_subgroup_samples: int | None = None,
 ) -> None:
-    """Atomically write round metrics as strict JSON for external consumers (e.g. Prometheus exporter)."""
+    """Atomically write round metrics as strict JSON for external consumers (e.g. Prometheus exporter).
 
-    def safe(v: Any) -> Any:
-        return None if isinstance(v, float) and math.isnan(v) else v
-
+    Each model entry gets a ``subgroups`` list (see compute_subgroup_metrics)
+    when ``subgroups_by_version`` is given; NaN values become null.
+    """
+    subgroups_by_version = subgroups_by_version or {}
     payload = {
         "round_id": str(round_id),
         "evaluated_at": datetime.now(UTC).isoformat(),
-        "label_coverage": safe(label_coverage),
+        "label_coverage": label_coverage,
+        "subgroup_min_samples": min_subgroup_samples,
         "models": {
-            version: {"run_id": run_ids[version], **{k: safe(v) for k, v in m.items()}}
+            version: {
+                "run_id": run_ids[version],
+                **m,
+                **(
+                    {"subgroups": subgroups_by_version[version]}
+                    if version in subgroups_by_version
+                    else {}
+                ),
+            }
             for version, m in metrics_by_version.items()
         },
     }
+    payload = _json_safe(payload)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f"{target.name}.tmp")
@@ -182,6 +304,10 @@ def load_request_logs(log_dir: str | Path, *, live_only: bool = True) -> pd.Data
     paths = sorted(Path(log_dir).glob("requests-*.jsonl"))
     if not paths:
         raise FileNotFoundError(f"No request logs found in {log_dir}")
+    # An empty file would add a 0-column frame (same rule as drift_detection)
+    paths = [p for p in paths if p.stat().st_size > 0]
+    if not paths:
+        raise ValueError(f"Request logs in {log_dir} are empty")
 
     # convert_dates=False prevents pandas from parsing CRS_DEP_TIME (e.g. 900) as a timestamp
     logs = pd.concat(
@@ -275,12 +401,15 @@ def evaluate_round(
     metrics_path: str | Path | None = None,
     joined_path: str | Path | None = None,
     live_only: bool = True,
+    min_subgroup_samples: int = DEFAULT_MIN_SUBGROUP_SAMPLES,
 ) -> dict[str, str]:
-    """Join, score, and log one round (one MLflow run per model version).
+    """Join logged predictions with a labels file on JOIN_KEYS, then score the round.
 
-    Optionally writes summary metrics as JSON (metrics_path) and joined rows as
-    Parquet (joined_path), both atomically. Returns {model_version: run_id}.
+    Optionally writes the joined rows as Parquet (joined_path) before scoring;
+    see evaluate_joined_round for the rest. Returns {model_version: run_id}.
     """
+    _check_min_subgroup_samples(min_subgroup_samples)  # before anything is written
+
     joined = join_predictions_with_ground_truth(
         predictions, ground_truth, round_id, label_column, live_only=live_only
     )
@@ -295,20 +424,65 @@ def evaluate_round(
         joined.to_parquet(tmp, index=False)
         os.replace(tmp, target)
 
-    # Share of released labels we could score; a low value means the join is broken
-    label_coverage = len(joined) / len(ground_truth)
+    return evaluate_joined_round(
+        joined,
+        round_id,
+        n_labels=len(ground_truth),
+        metrics_path=metrics_path,
+        min_subgroup_samples=min_subgroup_samples,
+    )
 
-    run_ids, metrics_by_version = {}, {}
+
+def _check_min_subgroup_samples(min_subgroup_samples: int) -> None:
+    if min_subgroup_samples < 1:
+        raise ValueError("min_subgroup_samples must be at least one")
+
+
+def evaluate_joined_round(
+    joined: pd.DataFrame,
+    round_id,
+    *,
+    n_labels: int,
+    metrics_path: str | Path | None = None,
+    min_subgroup_samples: int = DEFAULT_MIN_SUBGROUP_SAMPLES,
+) -> dict[str, str]:
+    """Score, log and export a round whose predictions are already matched to labels.
+
+    ``joined`` needs y_true, y_pred (class names), model_version and the
+    SUBGROUP_COLUMNS, whatever the label source (the JOIN_KEYS file join above,
+    or labels received by request_id). ``n_labels`` is how many labels were
+    released, so label_coverage = len(joined) / n_labels. Logs one MLflow run
+    per model version and, if metrics_path is given, writes the summary JSON
+    atomically. Returns {model_version: run_id}.
+    """
+    _check_min_subgroup_samples(min_subgroup_samples)
+    if n_labels < 1:
+        raise ValueError("n_labels must be at least one")
+    if joined.empty:
+        raise ValueError(f"No scored flights in round {round_id}")
+
+    # Share of released labels we could score; a low value means the join is broken
+    label_coverage = len(joined) / n_labels
+
+    run_ids, metrics_by_version, subgroups_by_version = {}, {}, {}
 
     for version, rows in joined.groupby("model_version"):
         metrics = compute_round_metrics(rows["y_true"], rows["y_pred"])
         metrics["label_coverage"] = label_coverage
+        subgroups = compute_subgroup_metrics(rows, min_samples=min_subgroup_samples)
         metrics_by_version[version] = metrics
-        run_ids[version] = log_round_metrics(metrics, round_id, version)
+        subgroups_by_version[version] = subgroups
+        run_ids[version] = log_round_metrics(metrics, round_id, version, subgroups)
 
     if metrics_path is not None:
         write_round_metrics(
-            metrics_path, round_id, label_coverage, metrics_by_version, run_ids
+            metrics_path,
+            round_id,
+            label_coverage,
+            metrics_by_version,
+            run_ids,
+            subgroups_by_version=subgroups_by_version,
+            min_subgroup_samples=min_subgroup_samples,
         )
     return run_ids
 
@@ -339,6 +513,12 @@ def main() -> None:
         type=Path,
         help="Write the joined predictions+labels as Parquet",
     )
+    parser.add_argument(
+        "--min-subgroup-samples",
+        type=int,
+        default=DEFAULT_MIN_SUBGROUP_SAMPLES,
+        help="Minimum scored flights for an airline/origin subgroup to be reported",
+    )
 
     args = parser.parse_args()
 
@@ -349,6 +529,7 @@ def main() -> None:
         args.label_column,
         metrics_path=args.output_metrics,
         joined_path=args.output_joined,
+        min_subgroup_samples=args.min_subgroup_samples,
     )
 
     for version, run_id in run_ids.items():

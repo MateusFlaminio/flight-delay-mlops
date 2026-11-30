@@ -197,10 +197,11 @@ Detailed in [`dvc_live.md`](dvc_live.md).
 | Predicted-class mix vs training reference | `flight_delay_predictions_total`, reference gauge; recording rules in `prometheus/rules.yml` compute 15 min shares and a prediction PSI (≥ 30 predictions) | Grafana dashboard 1 |
 | Input feature drift | `src/monitoring/drift_detection.py`: PSI + JS on `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`; KS on `DISTANCE`, `CRS_DEP_TIME`, `CRS_ARR_TIME`; live rows only | CLI output / JSON; Grafana dashboard 2 expects `flight_feature_drift_statistic` and `flight_feature_drifted` |
 | Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with labels on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME`; one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | MLflow; Grafana dashboard 3 expects `flight_model_*` and `flight_subgroup_*` |
+| Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 30) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; dashboard 3 expects `flight_subgroup_*` |
 
 > **Status:** dashboards 2 and 3 are provisioned, but no component exports their
-> metrics to Prometheus yet, subgroup metrics are not computed, and no alert rules
-> exist. See [`improvements.md`](improvements.md).
+> metrics to Prometheus yet (subgroup metrics are computed but only reach the
+> JSON output and MLflow), and no alert rules exist. See [`improvements.md`](improvements.md).
 
 ## 9. Configuration reference
 

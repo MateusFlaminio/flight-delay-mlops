@@ -4,14 +4,18 @@ import json
 import math
 
 import mlflow
+import numpy as np
 import pandas as pd
 import pytest
 
 from src.monitoring.evaluation import (
     LABELS,
     MONITORING_EXPERIMENT_NAME,
+    _json_safe,
     _read_labels_file,
     compute_round_metrics,
+    compute_subgroup_metrics,
+    evaluate_joined_round,
     evaluate_round,
     join_predictions_with_ground_truth,
     load_request_logs,
@@ -256,3 +260,171 @@ def test_read_labels_file_rejects_unsupported_extension(tmp_path):
     bad.write_text("{}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported labels file format"):
         _read_labels_file(bad)
+
+
+def joined_rows(rows):
+    """Build joined rows from (carrier, origin, y_true, y_pred) tuples."""
+    return pd.DataFrame(
+        rows, columns=["OP_UNIQUE_CARRIER", "ORIGIN", "y_true", "y_pred"]
+    )
+
+
+def by_group(records, group_type):
+    return {r["group_value"]: r for r in records if r["group_type"] == group_type}
+
+
+def test_subgroup_metrics_per_airline():
+    joined = joined_rows(
+        [
+            ("AA", "JFK", ON, ON),
+            ("AA", "JFK", ON, MOD),
+            ("AA", "JFK", MOD, MOD),
+            ("AA", "JFK", MOD, SEV),
+            ("AA", "JFK", SEV, SEV),
+            ("DL", "ATL", ON, ON),
+            ("DL", "ATL", MOD, MOD),
+        ]
+    )
+    airlines = by_group(compute_subgroup_metrics(joined, min_samples=1), "airline")
+
+    aa = airlines["AA"]  # same case as test_known_mixed_case
+    assert aa["n_samples"] == 5
+    assert aa["f1_macro"] == pytest.approx(11 / 18)
+    assert aa["accuracy"] == pytest.approx(0.6)
+    assert aa["recall"] == {ON: 0.5, MOD: 0.5, SEV: 1.0}
+    assert aa["recall_macro"] == pytest.approx(2 / 3)
+
+    dl = airlines["DL"]
+    assert dl["f1_macro"] == 1.0
+    assert dl["recall"][ON] == 1.0
+    assert math.isnan(dl["recall"][SEV])  # no severe flights in the group
+    assert dl["recall_macro"] == 1.0  # the absent class is left out of the average
+
+
+def test_subgroup_metrics_per_origin_and_sorted():
+    joined = joined_rows(
+        [("UA", "SFO", ON, ON), ("AA", "JFK", ON, ON), ("AA", "ATL", MOD, ON)]
+    )
+    records = compute_subgroup_metrics(joined, min_samples=1)
+    keys = [(r["group_type"], r["group_value"]) for r in records]
+    assert keys == [
+        ("airline", "AA"),
+        ("airline", "UA"),
+        ("origin", "ATL"),
+        ("origin", "JFK"),
+        ("origin", "SFO"),
+    ]
+    assert by_group(records, "origin")["ATL"]["recall"][MOD] == 0.0
+
+
+def test_subgroup_metrics_skip_small_groups():
+    joined = joined_rows([("AA", "JFK", ON, ON)] * 3 + [("DL", "JFK", ON, ON)] * 2)
+    records = compute_subgroup_metrics(joined, min_samples=3)
+    assert [(r["group_type"], r["group_value"]) for r in records] == [
+        ("airline", "AA"),
+        ("origin", "JFK"),
+    ]
+    with pytest.raises(ValueError, match="min_samples"):
+        compute_subgroup_metrics(joined, min_samples=0)
+
+
+def test_evaluate_round_writes_subgroups_per_model_version(local_mlflow, tmp_path):
+    preds = pd.DataFrame(
+        [
+            logged(ON, carrier="AA", dep=900, model_version=3),
+            logged(MOD, carrier="AA", dep=1000, model_version=3),
+            logged(ON, carrier="DL", dep=900, model_version=4),
+        ]
+    )
+    truth = pd.DataFrame(
+        [
+            flight(carrier="AA", dep=900, ARR_DELAY_CLASS=1),
+            flight(carrier="AA", dep=1000, ARR_DELAY_CLASS=1),
+            flight(carrier="DL", dep=900, ARR_DELAY_CLASS=1),
+        ]
+    )
+    out = tmp_path / "metrics.json"
+    run_ids = evaluate_round(
+        preds, truth, round_id="5", metrics_path=out, min_subgroup_samples=2
+    )
+
+    data = json.loads(out.read_text(encoding="utf-8"))  # strict JSON (no NaN)
+    assert data["subgroup_min_samples"] == 2
+    v3 = data["models"]["3"]["subgroups"]
+    assert [(s["group_type"], s["group_value"]) for s in v3] == [
+        ("airline", "AA"),
+        ("origin", "JFK"),
+    ]
+    assert v3[0]["n_samples"] == 2
+    assert v3[0]["recall"] == {ON: 0.5, MOD: None, SEV: None}
+    assert data["models"]["4"]["subgroups"] == []  # 1 flight < min samples
+
+    run = mlflow.get_run(run_ids["3"])
+    assert run.data.metrics["subgroup_airline_count"] == 1
+    assert run.data.metrics["subgroup_airline_f1_macro_min"] == pytest.approx(
+        v3[0]["f1_macro"]
+    )
+    artifacts = [a.path for a in mlflow.MlflowClient().list_artifacts(run_ids["3"])]
+    assert "subgroups_round_5.json" in artifacts
+
+
+def test_evaluate_round_rejects_invalid_min_subgroup_samples(local_mlflow):
+    preds = pd.DataFrame([logged(ON)])
+    truth = pd.DataFrame([flight(ARR_DELAY_CLASS=1)])
+    with pytest.raises(ValueError, match="min_subgroup_samples"):
+        evaluate_round(preds, truth, round_id="1", min_subgroup_samples=0)
+
+
+def test_evaluate_round_validates_before_writing_joined(local_mlflow, tmp_path):
+    preds = pd.DataFrame([logged(ON)])
+    truth = pd.DataFrame([flight(ARR_DELAY_CLASS=1)])
+    out = tmp_path / "joined.parquet"
+    with pytest.raises(ValueError, match="min_subgroup_samples"):
+        evaluate_round(
+            preds, truth, round_id="1", joined_path=out, min_subgroup_samples=0
+        )
+    assert not out.exists()
+
+
+def test_evaluate_joined_round_uses_released_label_count(local_mlflow, tmp_path):
+    joined = joined_rows([("AA", "JFK", ON, ON), ("DL", "ATL", MOD, ON)])
+    joined["model_version"] = "7"
+    out = tmp_path / "metrics.json"
+    run_ids = evaluate_joined_round(
+        joined, "9", n_labels=4, metrics_path=out, min_subgroup_samples=1
+    )
+
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(run_ids) == {"7"}
+    assert data["label_coverage"] == 0.5
+    assert len(data["models"]["7"]["subgroups"]) == 4
+    with pytest.raises(ValueError, match="n_labels"):
+        evaluate_joined_round(joined, "9", n_labels=0)
+
+
+def test_json_safe_handles_non_finite_and_numpy_values():
+    out = _json_safe(
+        {
+            "inf": float("inf"),
+            "ninf": [float("-inf")],
+            "nan32": np.float32("nan"),
+            "half": np.float32(0.5),
+            "count": np.int64(3),
+        }
+    )
+    assert out == {"inf": None, "ninf": [None], "nan32": None, "half": 0.5, "count": 3}
+    assert type(out["half"]) is float and type(out["count"]) is int
+    json.dumps(out, allow_nan=False)
+
+
+def test_load_request_logs_skips_empty_files(tmp_path):
+    (tmp_path / "requests-2026-01-04.jsonl").touch()
+    with pytest.raises(ValueError, match="empty"):
+        load_request_logs(tmp_path)
+
+    pd.DataFrame([logged(ON)]).to_json(
+        tmp_path / "requests-2026-01-05.jsonl", orient="records", lines=True
+    )
+    logs = load_request_logs(tmp_path)
+    assert len(logs) == 1
+    assert "OP_UNIQUE_CARRIER" in logs.columns
