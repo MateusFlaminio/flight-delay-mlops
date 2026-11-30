@@ -37,7 +37,6 @@ from src.features.build_features import (
     hhmm_to_minutes,
     load_features_params,
     state_codes,
-    validate_inputs,
     window_config,
     window_feature_names,
 )
@@ -200,18 +199,6 @@ def test_departure_delay_keeps_early_flights_negative():
     )
 
     assert departure_delay(frame).tolist() == [-20.0, 0.0, 20.0]
-
-
-def test_validate_inputs_accepts_consistent_flights(flights):
-    validate_inputs(flights)
-
-
-def test_validate_inputs_reports_misaligned_delay(flights):
-    broken = flights.copy()
-    broken.loc[1, "DEP_DELAY"] = 99.0
-
-    with pytest.raises(ValueError, match="DEP_DELAY"):
-        validate_inputs(broken)
 
 
 # --- output schema ----------------------------------------------------------

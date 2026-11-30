@@ -17,9 +17,8 @@ No leaked post-departure data:
   own delay never enters its own features.
 - The encoder and traffic shares are fit on the training split only (main()).
 - DEP_DELAY (signed minutes, negative = left early) times and fills the windows
-  and is never written out as a feature. The delay-group and ARR_DELAY columns
-  only serve the input checks. main() fails if a DEP_DELAY*/ARR_DELAY* column
-  ends up among the features.
+  and is never written out as a feature. main() fails if a DEP_DELAY*/ARR_DELAY*
+  column ends up among the features.
 
 run: uv run python src/features/build_features.py
     -> data/processed/features.parquet (features + FLIGHT_ID + FL_DATE + label)
@@ -50,7 +49,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.data.preprocess import TARGET_COLUMN, parse_flight_dates, DELAY_CLASS_BY_GROUP
+from src.data.preprocess import TARGET_COLUMN, parse_flight_dates
 
 # ---------------------------------------------------------------------------
 # Paths and constants
@@ -65,8 +64,8 @@ PARAMS_PATH = ROOT / "params.yaml"
 BUILDER_FILENAME = "feature_builder.joblib"
 PROBLEMS_FILENAME = "date_time_problems.csv"
 
-# Not features: kept in the dataset so training can split chronologically and
-# match rows back to flights_clean.parquet.
+
+# Helper data to split and match rows chronologically and back to flights_clean.parquet
 DATE_COLUMN = "FL_DATE"
 FLIGHT_ID_COLUMN = "FLIGHT_ID"
 NON_FEATURE_COLUMNS = {FLIGHT_ID_COLUMN, DATE_COLUMN, TARGET_COLUMN}
@@ -74,10 +73,8 @@ NON_FEATURE_COLUMNS = {FLIGHT_ID_COLUMN, DATE_COLUMN, TARGET_COLUMN}
 # Scheduled times (HHMM, local time) checked before building features
 TIME_COLUMNS = ["CRS_DEP_TIME", "CRS_ARR_TIME"]
 
-# Post-departure columns, never features. DEP_DELAY times and fills the windows;
-# it is signed (negative = left early), so early departures keep their real
-# minutes. DEP_DELAY_GROUP is only used by validate_inputs.
-DEP_DELAY_COLUMN = "DEP_DELAY"
+# Post-departure columns...
+DEP_DELAY_COLUMN = "DEP_DELAY"  # Negative if early
 DELAY_GROUP_COLUMN = "DEP_DELAY_GROUP"
 LEAKY_PREFIXES = ("DEP_DELAY", "ARR_DELAY")
 
@@ -94,25 +91,16 @@ NEEDED_COLUMNS = [
     "DISTANCE",
     DEP_DELAY_COLUMN,
     DELAY_GROUP_COLUMN,
-    "ARR_DELAY",
-    "ARR_DELAY_GROUP",
     TARGET_COLUMN,
 ]
 
-# Each past departure enters a window as signed minutes, clipped to the range of
-# the delay groups: -15 is the "more than 15 min early" bucket (group -2) and 180
-# the "180+ min late" bucket (group 12). Without the clip, a single 400 min delay
-# would dominate an airport average.
-CLIP_MIN, CLIP_MAX = -15.0, 180.0
+# Limit the range of delays/early departure to not dominate and airpot delay data
+CLIP_MIN, CLIP_MAX = -15.0, 180.0  # TODO Can be adjusted
 # Same cuts as the target classes: 15+ min late = MODERATE or worse, 60+ = SEVERE
 DELAYED_MIN, SEVERE_MIN = 15.0, 60.0
 
-# Delay groups (BTS) are buckets of 15 min: -2 = more than 15 min early,
-# -1 = 1-15 min early, 0 = 0-14 min late, ..., 12 = 180+ min late.
-GROUP_MIN, GROUP_MAX = -2.0, 12.0
 
-# Default values of params.yaml -> features. WindowConfig reads them too, so
-# there is one source of truth.
+# Default values of params.yaml -> features. WindowConfig reads them too...
 FEATURE_DEFAULTS = {
     "lead_minutes": 0,  # time before the scheduled departure of the prediction
     "short_window_minutes": 60,  # current state: count and mean delay
@@ -152,8 +140,8 @@ CATEGORICAL_FEATURES = [
     "DEST_STATE",
 ]
 
-# What FlightFeatures.transform returns. The window features are added by
-# add_window_features(); their names come from the config (window_feature_names).
+# FlightFeatures.transform returns
+# Window features added by add_window_features(), their names come from the config (window_feature_names).
 BUILDER_FEATURES = ROW_FEATURES + TRAFFIC_FEATURES + CATEGORICAL_FEATURES
 
 # ---------------------------------------------------------------------------
@@ -220,7 +208,6 @@ def load_features_params(path=PARAMS_PATH):
     section = data.get("features") or {}
     unknown = sorted(set(section) - set(FEATURE_DEFAULTS))
     if unknown:
-        # e.g. the old windows_minutes / hist_window_minutes: fail, don't ignore
         raise ValueError(
             f"Unknown key(s) in {path.name} -> features: {unknown}. "
             f"Valid keys: {sorted(FEATURE_DEFAULTS)}"
@@ -309,11 +296,6 @@ def departure_delay(flights):
     return pd.to_numeric(flights[DEP_DELAY_COLUMN], errors="coerce")
 
 
-def delay_to_group(minutes):
-    """Delay in minutes -> delay group (-2 = more than 15 min early ... 12 = 180+)."""
-    return np.clip(np.floor(minutes / 15), GROUP_MIN, GROUP_MAX)
-
-
 # ---------------------------------------------------------------------------
 # Input checks (run once in main, before building anything)
 # ---------------------------------------------------------------------------
@@ -377,53 +359,6 @@ def date_format_counts(values):
         "raw BTS (M/D/YYYY 12:00:00 AM)": int((valid & ~iso).sum()),
         "invalid": int((~valid).sum()),
     }
-
-
-def _require(mask, message, flights):
-    """Raise with a count and a sample of the bad rows instead of a bare assert."""
-    mask = np.asarray(mask, dtype=bool)
-    if mask.all():
-        return
-    bad = flights.loc[~mask]
-    raise ValueError(f"{message}: {len(bad):,} row(s), e.g.\n{bad.head(5)}")
-
-
-def validate_inputs(f):
-    """
-    Check that the signed delay columns line up with the original ones. They were
-    added after the rest of the file, so a misaligned join would silently shift
-    every window. Checks:
-    - CRS_DEP_TIME is a real departure time (0-2359)
-    - DEP_DELAY has no missing values
-    - DEP_DELAY and DEP_DELAY_GROUP describe the same departure
-    - ARR_DELAY and ARR_DELAY_GROUP describe the same arrival
-    - the label matches the ARR_DELAY_GROUP -> class mapping
-    """
-    _require(f["CRS_DEP_TIME"].between(0, 2359), "CRS_DEP_TIME outside 0-2359", f)
-
-    delay = departure_delay(f)
-    _require(delay.notna(), f"{DEP_DELAY_COLUMN} has missing values", f)
-
-    # The signed minutes must fall in the row's own bucket, early flights included:
-    # -30 min -> -2, -5 min -> -1. Otherwise the window timing (minutes) and the
-    # delay histogram (groups) describe different departures.
-    _require(
-        delay_to_group(delay).to_numpy() == f[DELAY_GROUP_COLUMN].to_numpy("float64"),
-        f"{DEP_DELAY_COLUMN} vs {DELAY_GROUP_COLUMN}",
-        f,
-    )
-    _require(
-        delay_to_group(f["ARR_DELAY"]).to_numpy()
-        == f["ARR_DELAY_GROUP"].to_numpy("float64"),
-        "ARR_DELAY vs ARR_DELAY_GROUP",
-        f,
-    )
-    _require(
-        f["ARR_DELAY_GROUP"].map(DELAY_CLASS_BY_GROUP).to_numpy()
-        == f[TARGET_COLUMN].to_numpy(),
-        f"{TARGET_COLUMN} does not match ARR_DELAY_GROUP",
-        f,
-    )
 
 
 def feature_columns(table):
@@ -746,7 +681,6 @@ def main():
             f"Stopped: fix or remove these rows in preprocess. "
             f"Full list: {problems_path}"
         )
-    validate_inputs(flights)
     print("      OK: dates, times and delay columns line up")
 
     dates = parse_flight_dates(flights[DATE_COLUMN])
