@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -40,7 +40,18 @@ class FlightRecord(BaseModel):
 
 class BatchInferenceRequest(BaseModel):
     instances: list[FlightRecord]
+    request_id: str
+    mode: Literal["live", "sandbox"] = "live"
 
 
 class BatchInferenceResponse(BaseModel):
     classifications: list[Literal["on_time", "moderate_delay", "severe_delay"]]
+
+
+class GroundTruthRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    request_id: str
+    mode: Literal["live", "sandbox"] = "live"
+    labels: list[Literal["on_time", "moderate_delay", "severe_delay"]]
+    outcomes: list[dict[str, Any]] = Field(default_factory=list)

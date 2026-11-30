@@ -14,6 +14,8 @@ env:
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+  GF_SECURITY_ADMIN_USER: ${{ vars.GF_SECURITY_ADMIN_USER }}
+  GF_SECURITY_ADMIN_PASSWORD: ${{ secrets.GF_SECURITY_ADMIN_PASSWORD }}
 
 permissions:
   contents: read
@@ -57,10 +59,27 @@ jobs:
         run: |
           echo "Pulling production image on VM2..."
           docker compose -f infrastructure/vm2_production/docker-compose.yml pull serving-api
-          echo "Starting production containers on VM2..."
-          docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --remove-orphans
+          echo "Starting production serving-api container on VM2..."
+          docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --remove-orphans serving-api
 
       - name: Verify Live Service Health
         run: |
-          curl -f --retry 10 --retry-all-errors --retry-delay 3 http://localhost:8000/health || (echo "Production health check failed!" && exit 1)
-          echo "Production deployment on VM2 verified!"
+          # /health returns 503 until the model is loaded from MLflow
+          curl -f --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8080/health || (echo "Production health check failed!" && exit 1)
+          echo "Verifying /classify inference..."
+          curl -f -X POST http://localhost:8080/classify \
+            -H "Content-Type: application/json" \
+            -d '{"request_id":"${{ github.run_id }}-${{ github.run_attempt }}-production","mode":"live","instances": [{
+           "DAY_OF_WEEK": 1,
+           "FL_DATE": "2024-01-15",
+           "OP_UNIQUE_CARRIER": "AA",
+           "ORIGIN": "JFK",
+           "ORIGIN_CITY_NAME": "New York, NY",
+           "DEST": "LAX",
+           "DEST_CITY_NAME": "Los Angeles, CA",
+           "CRS_DEP_TIME": 800,
+           "CRS_ARR_TIME": 1100,
+           "DISTANCE": 2475.0
+          }]}'
+
+

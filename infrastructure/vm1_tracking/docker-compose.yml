@@ -48,6 +48,21 @@ services:
     networks:
       - mlflow-net
 
+  dvc-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.dvc-worker
+    profiles: ["jobs"]
+    entrypoint: []                       # so `run ... sh script.sh` isn't hijacked by the image's entrypoint
+    user: "1001:1001"
+    working_dir: /flight-delay-mlops
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      HOME: /tmp
+    volumes:
+      - ../..:/flight-delay-mlops
+
 volumes:
   postgres_data:
   mlflow_artifacts:

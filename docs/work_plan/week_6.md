@@ -10,11 +10,11 @@
 ## José: ML Modeling & Experiment Tracking Lead (Champion Model & CT Logic)
 
 * **Finalize Champion Model:** Select the best performing model from your Week 5 exploration and register it.
-* **Automated Promotion:** Write the evaluation script for the CT pipeline: if the newly retrained model performs better on the recent drift data than the current `Production` model, automatically tag the new one as `Production`.
+* **Automated Promotion Integration:** Integrate the performance gating logic (from Week 5) directly into the automated CT workflow. The script must compare the newly retrained model against the active `@production` model using the newest ground-truth data.
 
 ## Mateus: MLOps Infra, Serving & CI/CD Lead (CT Pipeline Automation)
 
-* **CT GitHub Action:** Co-author `.github/workflows/5_continuous_training.yml` with Daniel. Build the automation that spins up a training container, runs José's script, and redeploys the FastAPI service if a new model is promoted.
+* **Dockerized CT Pipeline:** Co-author `.github/workflows/5_continuous_training.yml`. Ensure the automation spins up the *Docker training container* (built in Week 4), runs the gated promotion script, and only redeploys the API if the gate passes.
 
 ## Daniel: Observability, Drift & CT Lead (CT Trigger & Alert Webhooks)
 

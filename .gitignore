@@ -72,6 +72,9 @@ mlartifacts/
 logs/
 prediction_logs/
 !prediction_logs/.gitkeep
+reports/
+request_logs/
+data/inference/
 
 # Environment variables
 .env
