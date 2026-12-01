@@ -214,7 +214,7 @@ labels file ─► docker exec monitoring-jobs … evaluation ─► monitoring_
 - `src/monitoring/exporter.py` re-reads the files on every scrape and holds no state. If a file is missing or broken,
   `flight_monitoring_source_up{source="drift"|"evaluation"}` drops to 0. The "Monitoring Pipeline Freshness"
   row on dashboards 2 and 3 shows that value, plus the age of the last drift run and evaluation.
-- Only the newest round file (by `evaluated_at`) is exported. Prometheus keeps the earlier rounds as history.
+- Only the newest round file (by `evaluated_at`) is exported. Prometheus keeps the earlier rounds as history, so its retention is raised from the 15-day default to `PROMETHEUS_RETENTION_TIME` (default `1y`). The round JSON files and MLflow runs remain the long-term record.
 - None of this is versioned with DVC. The DVC pipeline (§7, [`dvc_live.md`](dvc_live.md)) only uses the
   batch logs and `/labels`. Monitoring results live in the `monitoring_data` volume and in MLflow, and
   training never reads them.

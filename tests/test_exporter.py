@@ -201,6 +201,43 @@ def test_malformed_files_do_not_break_scrape(tmp_path):
     assert reg.get_sample_value("flight_model_f1_macro", {"model_version": "3"}) == 0.6
 
 
+@pytest.mark.parametrize("results", [5, "PSI", {"feature": "ORIGIN"}])
+def test_non_list_drift_results_do_not_break_scrape(tmp_path, results):
+    drift = {"results": results, "n_reference_rows": 100, "n_current_rows": 10}
+    (tmp_path / "drift.json").write_text(json.dumps(drift), encoding="utf-8")
+
+    reg = registry_for(tmp_path)
+    assert reg.get_sample_value("flight_monitoring_source_up", {"source": "drift"}) == 1
+    assert (
+        reg.get_sample_value("flight_feature_drift_rows", {"dataset": "current"}) == 10
+    )
+    assert not any(
+        s.name == "flight_feature_drift_statistic"
+        for family in reg.collect()
+        for s in family.samples
+    )
+
+
+@pytest.mark.parametrize("subgroups", [5, "airline", {"group_type": "airline"}])
+def test_non_list_subgroups_do_not_break_scrape(tmp_path, subgroups):
+    (tmp_path / "rounds").mkdir()
+    round_data = {
+        "round_id": "1",
+        "models": {"3": {"f1_macro": 0.6, "subgroups": subgroups}},
+    }
+    (tmp_path / "rounds" / "round_1.json").write_text(
+        json.dumps(round_data), encoding="utf-8"
+    )
+
+    reg = registry_for(tmp_path)
+    assert reg.get_sample_value("flight_model_f1_macro", {"model_version": "3"}) == 0.6
+    assert not any(
+        s.name == "flight_subgroup_f1_macro"
+        for family in reg.collect()
+        for s in family.samples
+    )
+
+
 @pytest.mark.parametrize(
     "dashboard",
     ["grafana_input_feature_drift.json", "grafana_model_subgroup_performance.json"],
@@ -212,6 +249,7 @@ def test_dashboard_metrics_are_exported(tmp_path, dashboard):
     exported = {family.name for family in registry_for(tmp_path).collect()}
 
     text = (DASHBOARD_DIR / dashboard).read_text(encoding="utf-8")
-    queried = set(re.findall(r"\bflight_[a-z_]+\b", text))
+    # Digits matter: without them flight_model_f1_* never matches and is not checked
+    queried = set(re.findall(r"\bflight_[a-z0-9_]+\b", text))
     assert queried, "dashboard queries no flight_* metrics"
     assert queried <= exported, f"not exported: {sorted(queried - exported)}"

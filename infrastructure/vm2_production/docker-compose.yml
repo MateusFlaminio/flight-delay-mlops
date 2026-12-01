@@ -136,6 +136,8 @@ services:
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
+      # Default is 15d; dashboard 3's per-round history lives only in Prometheus
+      - '--storage.tsdb.retention.time=${PROMETHEUS_RETENTION_TIME:-1y}'
       - '--web.console.libraries=/usr/share/prometheus/console_libraries'
       - '--web.console.templates=/usr/share/prometheus/consoles'
     networks:

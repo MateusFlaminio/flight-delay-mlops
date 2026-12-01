@@ -105,7 +105,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 - **Categorical encoding.** Alphabetical integer codes impose an arbitrary order on high-cardinality airports. Try HGB native categorical support, or target/frequency encoding fit inside the pipeline.
 - **Timezones.** Scheduled times are local. A `TODO` in `build_features.py` calls for a team decision on this.
 - **Model serialization coupling.** Models are cloudpickled with `code_paths=src`, so renaming or moving classes in `src/` can break loading of older registered versions. Keep `FlightFeatures` backward-compatible, or version it.
-- **Data retention.** The `request_logs` volume grows without limit. `data/pending/` on VM1 isn't backed up, and pending rows never expire.
+- **Data retention.** The `request_logs` volume grows without limit. `data/pending/` on VM1 isn't backed up, and pending rows never expire. Prometheus retention is time-based only (`PROMETHEUS_RETENTION_TIME`, default `1y`). There's no `--storage.tsdb.retention.size` cap, and the `prometheus_data` volume isn't backed up.
 - **Leftover comments.** Some informal comments and `IDEA`/`TODO` notes remain in `build_features.py` and `serving/app.py`. Clean them up before submission.
 
 ---

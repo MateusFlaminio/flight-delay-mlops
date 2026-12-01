@@ -92,6 +92,13 @@ def _load_json(path: Path) -> dict | None:
     return data
 
 
+def _records(value: Any) -> list[dict]:
+    """The dict entries of a JSON list; anything else (dict, string, number) -> []."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
 def _latest_round(rounds_dir: Path) -> dict | None:
     """Newest readable round file by evaluated_at (file mtime as a fallback)."""
     candidates: list[tuple[float, dict]] = []
@@ -146,9 +153,7 @@ class MonitoringCollector(Collector):
             "1 if the feature/test exceeded its drift threshold, else 0",
             labels=["feature", "test"],
         )
-        for result in data.get("results") or []:
-            if not isinstance(result, dict):
-                continue
+        for result in _records(data.get("results")):
             labels = [str(result.get("feature")), str(result.get("test"))]
             if (value := _number(result.get("statistic"))) is not None:
                 statistic.add_metric(labels, value)
@@ -211,9 +216,7 @@ class MonitoringCollector(Collector):
                 if (value := _number(metrics.get(f"f1_{label}"))) is not None:
                     f1_class.add_metric([version, label], value)
 
-            for record in metrics.get("subgroups") or []:
-                if not isinstance(record, dict):
-                    continue
+            for record in _records(metrics.get("subgroups")):
                 labels = [
                     version,
                     str(record.get("group_type")),
