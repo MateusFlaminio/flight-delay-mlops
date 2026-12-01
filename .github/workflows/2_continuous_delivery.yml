@@ -13,8 +13,11 @@ env:
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+  SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  SOURCE_BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
 
 permissions:
+  actions: write
   contents: read
   packages: write
 
@@ -26,7 +29,8 @@ jobs:
   train-model:
     name: Train Model
     runs-on: [self-hosted, VM1]
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # Pull request CI runs push no images, so they must not start the delivery chain.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request') }}
 
     steps:
       - name: Check out repository
@@ -123,3 +127,16 @@ jobs:
       - name: Remove serving container
         if: always()
         run: docker rm -f serving-app || true
+
+      # Chained with workflow_dispatch rather than workflow_run, so the next stage
+      # receives the commit that was actually built.
+      - name: Trigger Continuous Staging
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/3_continuous_staging.yml/dispatches" \
+            -d "{\"ref\":\"${DEFAULT_BRANCH}\",\"inputs\":{\"sha\":\"${SOURCE_SHA}\",\"branch\":\"${SOURCE_BRANCH}\"}}"
