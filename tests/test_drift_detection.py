@@ -378,3 +378,24 @@ def test_cli_wires_ks_stat_threshold_filters_sandbox_and_writes_json_and_csv(
     assert not out_csv.with_name(f"{out_csv.name}.tmp").exists()
     dist_row = csv_df.set_index(["feature", "test"]).loc[("DISTANCE", "KS")]
     assert bool(dist_row["drifted"]) is True
+
+
+def test_read_table_window_days_keeps_only_recent_logs(tmp_path) -> None:
+    from datetime import date
+
+    for day in ("2026-11-20", "2026-11-24", "2026-11-30"):
+        (tmp_path / f"requests-{day}.jsonl").write_text(
+            json.dumps({"day": day}) + "\n", encoding="utf-8"
+        )
+    (tmp_path / "requests-1.jsonl").write_text('{"day":"bad"}\n', encoding="utf-8")
+
+    result = _read_table(tmp_path, window_days=7, today=date(2026, 11, 30))
+    assert result["day"].tolist() == ["2026-11-24", "2026-11-30"]
+
+    everything = _read_table(tmp_path)
+    assert len(everything) == 4
+
+    with pytest.raises(ValueError, match="last 1 days"):
+        _read_table(tmp_path, window_days=1, today=date(2026, 12, 5))
+    with pytest.raises(ValueError, match="window_days"):
+        _read_table(tmp_path, window_days=0)

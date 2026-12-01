@@ -195,13 +195,52 @@ Detailed in [`dvc_live.md`](dvc_live.md).
 | ------ | ------ | ----------------- |
 | API health, throughput, latency, 5xx | instrumentator + `flight_delay_model_ready` | Grafana dashboard 1 |
 | Predicted-class mix vs training reference | `flight_delay_predictions_total`, reference gauge; recording rules in `prometheus/rules.yml` compute 15 min shares and a prediction PSI (≥ 30 predictions) | Grafana dashboard 1 |
-| Input feature drift | `src/monitoring/drift_detection.py`: PSI + JS on `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`; KS on `DISTANCE`, `CRS_DEP_TIME`, `CRS_ARR_TIME`; live rows only | CLI output / JSON; Grafana dashboard 2 expects `flight_feature_drift_statistic` and `flight_feature_drifted` |
-| Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with labels on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME`; one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | MLflow; Grafana dashboard 3 expects `flight_model_*` and `flight_subgroup_*` |
-| Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 30) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; dashboard 3 expects `flight_subgroup_*` |
+| Input feature drift | `src/monitoring/drift_detection.py`: PSI + JS on `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`; KS on `DISTANCE`, `CRS_DEP_TIME`, `CRS_ARR_TIME`; live rows only | `monitoring-jobs` writes `drift.json` every 15 min (last 7 days of logs); exporter → Grafana dashboard 2 |
+| Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with labels on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME`; one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | MLflow; `rounds/round_<id>.json` → exporter → Grafana dashboard 3 (`flight_model_*`) |
+| Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 30) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; exporter → dashboard 3 (`flight_subgroup_*`) |
 
-> **Status:** dashboards 2 and 3 are provisioned, but no component exports their
-> metrics to Prometheus yet (subgroup metrics are computed but only reach the
-> JSON output and MLflow), and no alert rules exist. See [`improvements.md`](improvements.md).
+### Offline monitoring on VM2
+
+```
+request_logs ─► monitoring-jobs (drift every 15 min) ─► monitoring_data:/drift.json ─┐
+labels file ─► docker exec monitoring-jobs … evaluation ─► monitoring_data:/rounds/ ─┤
+                                                         monitoring-exporter :9101 ◄─┘ ◄── Prometheus ◄── Grafana 2 & 3
+```
+
+- `monitoring-jobs` and `monitoring-exporter` run the same image as `serving-api`, and workflow 4 deploys all three.
+  They share the named volume `monitoring_data`. It's a named volume rather than a bind mount because the
+  runner's checkout (`git clean -ffdx`) would delete git-ignored files under `data/`.
+- `src/monitoring/exporter.py` re-reads the files on every scrape and holds no state. If a file is missing or broken,
+  `flight_monitoring_source_up{source="drift"|"evaluation"}` drops to 0. The "Monitoring Pipeline Freshness"
+  row on dashboards 2 and 3 shows that value, plus the age of the last drift run and evaluation.
+- Only the newest round file (by `evaluated_at`) is exported. Prometheus keeps the earlier rounds as history.
+- None of this is versioned with DVC. The DVC pipeline (§7, [`dvc_live.md`](dvc_live.md)) only uses the
+  batch logs and `/labels`. Monitoring results live in the `monitoring_data` volume and in MLflow, and
+  training never reads them.
+- To try it locally, run the VM2 compose on your machine, send real flights from `flights_clean.parquet`
+  to `/classify` with `mode="live"`, and score them with their true `ARR_DELAY_CLASS` as a round. Don't do
+  this against VM2: live test traffic would distort production monitoring.
+
+**One-time setup** (reference sample for drift; the job retries every interval until it exists):
+
+```bash
+# where data/processed/flights_clean.parquet exists (locally or VM1)
+uv run python -m src.monitoring.drift_detection --save-reference-sample reference_sample.parquet
+# on VM2
+docker cp reference_sample.parquet flight-delay-monitoring-jobs:/data/monitoring/reference_sample.parquet
+docker compose -f infrastructure/vm2_production/docker-compose.yml restart prometheus  # load the new scrape job
+```
+
+**Per round**, once labels are released:
+
+```bash
+docker cp labels_round3.csv flight-delay-monitoring-jobs:/data/monitoring/labels/
+docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --round-id 3 \
+  --labels /data/monitoring/labels/labels_round3.csv --log-dir /data/request_logs \
+  --output-metrics /data/monitoring/rounds/round_3.json
+```
+
+> **Status:** no alert rules exist yet. See [`improvements.md`](improvements.md).
 
 ## 9. Configuration reference
 
@@ -213,6 +252,9 @@ Detailed in [`dvc_live.md`](dvc_live.md).
 | `MODEL_ALIAS` | serving | `production` (`staging` in CI) |
 | `MIN_F1_MACRO` | training quality gate | `0.33` |
 | `REQUEST_LOG_DIR` | serving, evaluation | `request_logs` locally, `/data/request_logs` in the container |
+| `MONITORING_DIR` | exporter | `data/monitoring` locally, `/data/monitoring` (volume `monitoring_data`) on VM2 |
+| `EXPORTER_PORT` | exporter | `9101` |
+| `DRIFT_INTERVAL_SECONDS` / `DRIFT_WINDOW_DAYS` | `monitoring-jobs` (VM2 compose) | `900` / `7` |
 | `INFERENCE_LOG_DIR` | serving | `/app/data/inference` |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | training container, dvc-worker | DVC R2 credentials |
 | `IMAGE_REPOSITORY` | VM2 compose | `ghcr.io/<owner>/flight-delay-mlops/serving` |

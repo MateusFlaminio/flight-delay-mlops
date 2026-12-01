@@ -17,3 +17,8 @@ scrape_configs:
     static_configs:
       # We use the Docker service name 'serving-api' to route internally
       - targets: ['serving-api:8000']
+
+  # Offline monitoring results: input drift and per-round/subgroup performance
+  - job_name: 'monitoring-exporter'
+    static_configs:
+      - targets: ['monitoring-exporter:9101']

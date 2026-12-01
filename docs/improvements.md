@@ -22,10 +22,10 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 | Automated tests + training in GitHub Actions | Done | Workflows 1–3 |
 | Dockerised inference + CD | Done | Workflows 1, 4; VM2 compose |
 | `/classify` batch API, validation, unseen categories | Done | Pydantic schemas; `-1` / `0` fallbacks |
-| Overall performance monitoring | Partial | `src/monitoring/evaluation.py` logs to MLflow, but nothing reaches Grafana |
-| Subgroup monitoring (airline, origin airport) | Partial | Computed by `evaluation.py` (JSON + MLflow); not exported to Grafana yet |
-| Input feature drift detection | Partial | CLI exists; not scheduled, not exported to Prometheus |
-| Performance drift over time | Partial | Per-round MLflow runs only |
+| Overall performance monitoring | Done | `evaluation.py` → MLflow + `rounds/*.json` → exporter → Grafana dashboard 3 (run manually per round) |
+| Subgroup monitoring (airline, origin airport) | Done | `evaluation.py` subgroups → exporter → Grafana dashboard 3 |
+| Input feature drift detection | Done | `monitoring-jobs` reruns it every 15 min on the last 7 days of logs → exporter → Grafana dashboard 2 |
+| Performance drift over time | Done | Per-round MLflow runs; Prometheus keeps the exported per-round history for dashboard 3 |
 | **Alerting strategy** | **Missing** | Only recording rules, no alert rules or notifications |
 | Technical report | **Missing** | `docs/technical_report.md` is empty |
 | Self- and peer-assessment | Missing | Not in the repository |
@@ -36,17 +36,15 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 
 ## 2. Missing features
 
-### P0: Metrics exporter for drift and round/subgroup performance
-- **Evidence:** `grafana_input_feature_drift.json` queries `flight_feature_drift_statistic` and `flight_feature_drifted`. `grafana_model_subgroup_performance.json` queries `flight_model_f1_macro`, `flight_model_accuracy`, `flight_model_f1_class`, `flight_model_label_coverage` and `flight_subgroup_*`. No code produces these metrics. `prometheus/prometheus.yml` only scrapes `serving-api`.
-- **Impact:** two of the three dashboards are empty, so monitoring can't be demonstrated.
-- **Fix:** add a small exporter (a `prometheus_client` HTTP server, or Pushgateway, or node-exporter textfile). It should read the JSON outputs of `drift_detection --output x.json` and `evaluation --output-metrics y.json` and expose the metric names the dashboards expect. Add it to the VM2 compose file and as a scrape target.
-- **Subgroup mapping:** each entry of `models[<version>].subgroups[]` in the evaluation JSON maps 1:1 to dashboard 3. Its `group_type` (`airline` | `origin`) and `group_value` keys become labels next to `model_version`, and `f1_macro`, `recall_macro` and `n_samples` become `flight_subgroup_f1_macro`, `flight_subgroup_recall` and `flight_subgroup_n_samples`. The per-class `recall` dict can optionally be published as `flight_subgroup_class_recall{class=...}`. Skip `null` values (a class absent from the group) instead of exporting them as 0.
-- **Exporter only reads JSON:** it should not run `evaluation.py` itself. Evaluation is a one-shot job per round (when labels are released) and always logs to MLflow, so running it periodically would create duplicate `round_<id>` runs.
+### ~~P0: Metrics exporter for drift and round/subgroup performance~~ (done 30 Nov 2026)
+- `src/monitoring/exporter.py` is a `prometheus_client` HTTP server (`monitoring-exporter` on VM2, port 9101, scraped by the `monitoring-exporter` job). On every scrape it re-reads `drift.json` and the newest `rounds/*.json` (by `evaluated_at`) from the `monitoring_data` volume and publishes the names dashboards 2 and 3 query: `flight_feature_drift_*`, `flight_feature_drifted`, `flight_model_*`, and `flight_subgroup_{f1_macro,recall,accuracy,n_samples,class_recall}`. It also publishes `flight_monitoring_source_up{source}` and the last-run timestamps that the new "Monitoring Pipeline Freshness" panels use. `null` values are skipped, and broken files never fail a scrape.
+- It only reads JSON and never runs `evaluation.py`, which is a one-shot job per round that always logs to MLflow.
+- `tests/test_exporter.py` checks that every `flight_*` metric the two dashboards query is actually exported.
 
 ### ~~P0: Subgroup performance (operating airline, origin airport)~~ (done 30 Nov 2026)
 - `compute_subgroup_metrics` in `src/monitoring/evaluation.py` scores each airline (`group_type="airline"`) and origin airport (`group_type="origin"`) per model version. A group needs at least `--min-subgroup-samples` scored flights (default 30).
 - The `--output-metrics` JSON has a top-level `subgroup_min_samples` and, per model, `subgroups: [{group_type, group_value, n_samples, f1_macro, accuracy, recall_macro, recall: {on_time, moderate_delay, severe_delay}}]`, with `null` for a class absent from the group (also left out of `recall_macro`). MLflow gets a `subgroups_round_<id>.json` artifact and the `subgroup_<type>_count` / `subgroup_<type>_f1_macro_min` metrics.
-- Tests are in `tests/test_evaluation.py`. Still open: exporting to Prometheus (see the exporter item above).
+- Tests are in `tests/test_evaluation.py`. Exported by `src/monitoring/exporter.py` (see above).
 
 ### P0: Alerting
 - **Evidence:** `prometheus/rules.yml` defines only recording rules. There is no Alertmanager and there are no Grafana contact points or alert rules.
@@ -64,8 +62,9 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 - `evaluate_round` only supports label files joined on the 5 `JOIN_KEYS` (BTS backtests). Live ground truth arrives at `POST /labels` keyed by `request_id` (`active_labels.jsonl` → VM1 `join_and_stage.py` → `data/joined/joined_*.parquet` with list columns).
 - **Fix:** add a loader that explodes those list columns into one row per flight (`y_true`, `y_pred`, `model_version`, `OP_UNIQUE_CARRIER`, `ORIGIN`) and passes them to `evaluate_joined_round(joined, round_id, n_labels=...)`, which already handles scoring, subgroups, MLflow and the JSON.
 
-### P1: Scheduled drift detection on VM2
-- `drift_detection.py` supports `--save-reference-sample` and JSON output, but no cron, compose service or workflow runs it against the `request_logs` volume.
+### ~~P1: Scheduled drift detection on VM2~~ (done 30 Nov 2026)
+- The `monitoring-jobs` compose service reruns `drift_detection` every `DRIFT_INTERVAL_SECONDS` (default 900) on the last `DRIFT_WINDOW_DAYS` (default 7) of the `request_logs` volume, using the new `--window-days` flag, and writes `drift.json` to the `monitoring_data` volume.
+- Still manual: building `reference_sample.parquet` and copying it into the volume once (see `docs/architecture.md` §8).
 
 ### P1: `src/monitoring/delayed_labels.py` is an empty placeholder
 - Either implement the label-ingestion helper it was meant to be, or delete it.

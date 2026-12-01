@@ -28,6 +28,61 @@ services:
     networks:
       - mlops_network
 
+  # Scheduled monitoring jobs. Runs input drift detection on the live request logs
+  # every DRIFT_INTERVAL_SECONDS and writes drift.json for the exporter. Per-round
+  # evaluation is run in this container by hand once labels are released
+  # (see docs/architecture.md, section 8).
+  monitoring-jobs:
+    image: ${IMAGE_REPOSITORY:-flight-delay-api}:production
+    container_name: flight-delay-monitoring-jobs
+    restart: unless-stopped
+    environment:
+      - MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI}
+      - REQUEST_LOG_DIR=/data/request_logs
+      - MONITORING_DIR=/data/monitoring
+      - DRIFT_INTERVAL_SECONDS=${DRIFT_INTERVAL_SECONDS:-900}
+      - DRIFT_WINDOW_DAYS=${DRIFT_WINDOW_DAYS:-7}
+    volumes:
+      - request_logs:/data/request_logs:ro
+      - monitoring_data:/data/monitoring
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          python -m src.monitoring.drift_detection \
+            --reference /data/monitoring/reference_sample.parquet \
+            --current /data/request_logs \
+            --window-days "$${DRIFT_WINDOW_DAYS}" \
+            --output /data/monitoring/drift.json \
+            || echo "drift detection failed; keeping the previous drift.json"
+          sleep "$${DRIFT_INTERVAL_SECONDS}"
+        done
+    networks:
+      - mlops_network
+
+  # Publishes drift.json and the newest rounds/*.json as Prometheus metrics
+  monitoring-exporter:
+    image: ${IMAGE_REPOSITORY:-flight-delay-api}:production
+    container_name: flight-delay-monitoring-exporter
+    restart: unless-stopped
+    environment:
+      - MONITORING_DIR=/data/monitoring
+      - EXPORTER_PORT=9101
+    volumes:
+      - monitoring_data:/data/monitoring:ro
+    command: ["python", "-m", "src.monitoring.exporter"]
+    expose:
+      - "9101"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9101/metrics')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - mlops_network
+
   prometheus:
     image: prom/prometheus:latest
     container_name: prometheus
@@ -35,6 +90,7 @@ services:
       - "9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules.yml:/etc/prometheus/rules.yml:ro
       - prometheus_data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
@@ -46,6 +102,7 @@ services:
     restart: unless-stopped
     depends_on:
       - serving-api
+      - monitoring-exporter
 
   grafana:
     image: grafana/grafana:latest
@@ -74,3 +131,4 @@ volumes:
   prometheus_data:
   grafana_data:
   request_logs:
+  monitoring_data:

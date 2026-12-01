@@ -31,7 +31,7 @@ and production monitoring with Prometheus/Grafana. See
 | `src/data/` | `preprocess.py` (raw CSV → clean Parquet + label), `split.py` (chronological splits) |
 | `src/features/` | `build_features.py` - `FlightFeatures` sklearn transformer |
 | `src/models/` | `train.py` (training, quality gate, MLflow logging), `registry.py` (staging/production aliases) |
-| `src/monitoring/` | `drift_detection.py` (PSI / JS / KS), `evaluation.py` (delayed-label scoring per round) |
+| `src/monitoring/` | `drift_detection.py` (PSI / JS / KS), `evaluation.py` (delayed-label scoring per round, overall and per airline/origin), `exporter.py` (publishes both to Prometheus) |
 | `serving/` | FastAPI app (`app.py`), request schemas, per-flight request log, Dockerfile |
 | `training/` | Training container (Dockerfile + entrypoint: `dvc pull` → `dvc repro` → train) |
 | `infrastructure/vm1_tracking/` | MLflow + PostgreSQL compose stack, DVC worker, ingest/join scripts |
@@ -105,7 +105,8 @@ uv run python -m src.monitoring.drift_detection --save-reference-sample referenc
 Defaults: PSI ≥ 0.2, JS ≥ 0.1, KS p < 0.05 **and** statistic ≥ 0.1 are flagged as
 drift. Sandbox rows are excluded unless `--include-sandbox` is passed. Other flags:
 `--categorical`, `--numerical`, `--psi-top-k` (default 25, rest grouped into `OTHER`),
-`--reference`, threshold overrides.
+`--reference`, `--window-days N` (only the last N days of a log directory), threshold overrides.
+On VM2 the `monitoring-jobs` container runs it every 15 minutes.
 
 ### Delayed-label evaluation
 
@@ -117,7 +118,18 @@ uv run python -m src.monitoring.evaluation --round-id 3 --labels labels_round3.p
 ```
 
 Logs one MLflow run per serving model version to the `production_monitoring`
-experiment (macro-F1, accuracy, per-class F1, confusion matrix, label coverage).
+experiment (macro-F1, accuracy, per-class F1, confusion matrix, label coverage, and
+per-airline / per-origin subgroups with at least `--min-subgroup-samples` flights).
+
+### Monitoring exporter
+
+```bash
+uv run python -m src.monitoring.exporter --metrics-dir data/monitoring --port 9101
+```
+
+Publishes `drift.json` and the newest `rounds/*.json` from `--metrics-dir` as the
+Prometheus metrics used by Grafana dashboards 2 and 3. See `docs/architecture.md` §8
+for the VM2 setup and the per-round procedure.
 
 ---
 
