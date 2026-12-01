@@ -1,0 +1,396 @@
+# promtool unit tests for rules.yml and alerts.yml.
+#
+#   docker run --rm -v "$PWD/infrastructure/vm2_production/prometheus:/prom" -w /prom \
+#     --entrypoint promtool prom/prometheus:v3.16.0 test rules tests/alerts_test.yml
+#
+# Each group feeds synthetic series and checks that an alert fires above its
+# threshold (after its `for`), and stays silent below it. promtool starts the clock
+# at 0, so time() == eval_time in seconds.
+
+rule_files:
+  - ../rules.yml
+  - ../alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # --- Serving -------------------------------------------------------------------
+  - name: serving API down and model not ready (fire only after the 2m `for`)
+    interval: 1m
+    input_series:
+      - series: 'up{job="serving-api", instance="serving-api:8000"}'
+        values: "1 0x10"
+      - series: 'flight_delay_model_ready{job="serving-api", instance="serving-api:8000"}'
+        values: "1 0x10"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ServingApiDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ServingApiDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: serving
+              job: serving-api
+              instance: serving-api:8000
+            exp_annotations:
+              summary: "Serving API is not reachable"
+              description: "Prometheus could not scrape serving-api:8000 for 2 minutes."
+              action: "Check `docker compose ps` / `docker logs flight-delay-api` on VM2 and restart the serving-api service."
+      - eval_time: 2m
+        alertname: ModelNotReady
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ModelNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: serving
+              job: serving-api
+              instance: serving-api:8000
+            exp_annotations:
+              summary: "Serving API has no model loaded"
+              description: "flight_delay_model_ready has been 0 for 2 minutes, so /classify returns 503."
+              action: "Check that MLflow on VM1 is reachable and that the @production alias exists; then restart serving-api."
+
+  - name: healthy serving API raises nothing
+    interval: 1m
+    input_series:
+      - series: 'up{job="serving-api", instance="serving-api:8000"}'
+        values: "1x10"
+      - series: 'flight_delay_model_ready{job="serving-api", instance="serving-api:8000"}'
+        values: "1x10"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ServingApiDown
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: ModelNotReady
+        exp_alerts: []
+
+  - name: 5xx share above 5% with real traffic fires
+    interval: 1m
+    input_series:
+      # 1 req/s OK, 0.1 req/s 5xx -> 9.1% errors; /metrics scrapes are ignored
+      - series: 'http_requests_total{job="serving-api", handler="/classify", method="POST", status="2xx"}'
+        values: "0+60x20"
+      - series: 'http_requests_total{job="serving-api", handler="/classify", method="POST", status="5xx"}'
+        values: "0+6x20"
+      - series: 'http_requests_total{job="serving-api", handler="/metrics", method="GET", status="2xx"}'
+        values: "0+4x20"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HighServerErrorRate
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: HighServerErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: serving
+            exp_annotations:
+              summary: "More than 5% of API requests fail with 5xx"
+              description: "5xx share over the last 5 minutes is 9.091%."
+              action: "Read the serving-api logs for the failing handler; roll back to the previous model version if a new model causes it."
+
+  - name: 5xx below 5%, or too little traffic, stays silent
+    interval: 1m
+    input_series:
+      # 3% errors at 1 req/s
+      - series: 'http_requests_total{job="serving-api", handler="/classify", method="POST", status="2xx", instance="a"}'
+        values: "0+60x20"
+      - series: 'http_requests_total{job="serving-api", handler="/classify", method="POST", status="5xx", instance="a"}'
+        values: "0+2x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HighServerErrorRate
+        exp_alerts: []
+
+  - name: 50% errors but only 2 requests per minute stays silent
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="serving-api", handler="/classify", method="POST", status="2xx"}'
+        values: "0+1x20"
+      - series: 'http_requests_total{job="serving-api", handler="/classify", method="POST", status="5xx"}'
+        values: "0+1x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HighServerErrorRate
+        exp_alerts: []
+
+  # --- Drift ---------------------------------------------------------------------
+  - name: shifted live prediction mix fires; sandbox traffic never does
+    interval: 1m
+    input_series:
+      - series: 'flight_delay_prediction_reference_share{job="serving-api", predicted_class="on_time"}'
+        values: "0.75x40"
+      - series: 'flight_delay_prediction_reference_share{job="serving-api", predicted_class="moderate_delay"}'
+        values: "0.2x40"
+      - series: 'flight_delay_prediction_reference_share{job="serving-api", predicted_class="severe_delay"}'
+        values: "0.05x40"
+      # live: 20% / 20% / 60% vs reference 75% / 20% / 5%
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="on_time", mode="live"}'
+        values: "0+2x40"
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="moderate_delay", mode="live"}'
+        values: "0+2x40"
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="severe_delay", mode="live"}'
+        values: "0+6x40"
+      # sandbox: the same shift, must not alert
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="on_time", mode="sandbox"}'
+        values: "0+2x40"
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="moderate_delay", mode="sandbox"}'
+        values: "0+2x40"
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="severe_delay", mode="sandbox"}'
+        values: "0+6x40"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PredictionDistributionShift
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: PredictionDistributionShift
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: drift
+              mode: live
+            exp_annotations:
+              summary: "Predicted class mix differs from the training reference (PSI > 0.2)"
+              description: "Live prediction PSI over the last 15 minutes is 2.094 (major shift above 0.2)."
+              action: "Compare dashboard 1 class shares with the reference; check input drift (dashboard 2) before retraining."
+
+  - name: live prediction mix matching the reference has PSI 0 and stays silent
+    interval: 1m
+    input_series:
+      - series: 'flight_delay_prediction_reference_share{job="serving-api", predicted_class="on_time"}'
+        values: "0.75x40"
+      - series: 'flight_delay_prediction_reference_share{job="serving-api", predicted_class="moderate_delay"}'
+        values: "0.2x40"
+      - series: 'flight_delay_prediction_reference_share{job="serving-api", predicted_class="severe_delay"}'
+        values: "0.05x40"
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="on_time", mode="live"}'
+        values: "0+15x40"
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="moderate_delay", mode="live"}'
+        values: "0+4x40"
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="severe_delay", mode="live"}'
+        values: "0+1x40"
+    promql_expr_test:
+      - expr: round(flight_delay_prediction_distribution_psi, 0.001)
+        eval_time: 25m
+        exp_samples:
+          - labels: '{mode="live"}'
+            value: 0
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: PredictionDistributionShift
+        exp_alerts: []
+
+  - name: too few live predictions (< 30 in 15 min) give no PSI
+    interval: 1m
+    input_series:
+      - series: 'flight_delay_prediction_reference_share{job="serving-api", predicted_class="on_time"}'
+        values: "0.75x40"
+      - series: 'flight_delay_predictions_total{job="serving-api", predicted_class="severe_delay", mode="live"}'
+        values: "0+1x40"
+    promql_expr_test:
+      - expr: flight_delay_prediction_distribution_psi
+        eval_time: 30m
+        exp_samples: []
+
+  - name: feature drifted for 30 minutes fires once per feature
+    interval: 1m
+    input_series:
+      - series: 'flight_feature_drifted{job="monitoring-exporter", feature="ORIGIN", test="PSI"}'
+        values: "1x40"
+      - series: 'flight_feature_drifted{job="monitoring-exporter", feature="ORIGIN", test="JS"}'
+        values: "1x40"
+      - series: 'flight_feature_drifted{job="monitoring-exporter", feature="DISTANCE", test="KS"}'
+        values: "0x40"
+      # drifted in one run only, then back to normal: must not fire
+      - series: 'flight_feature_drifted{job="monitoring-exporter", feature="DEP_HOUR", test="KS"}'
+        values: "1x15 0x25"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FeatureDriftDetected
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: FeatureDriftDetected
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: drift
+              feature: ORIGIN
+            exp_annotations:
+              summary: "Input feature ORIGIN has drifted"
+              description: "ORIGIN exceeded its drift threshold in consecutive drift runs (30 minutes)."
+              action: "Inspect dashboard 2 for the feature; if the shift is real and persistent, schedule retraining on recent data."
+
+  # --- Performance (latest evaluated round) ---------------------------------------
+  - name: round performance alerts
+    interval: 1m
+    input_series:
+      # v3: test F1 0.50, round F1 0.40 on 500 labels -> 0.10 drop
+      - series: 'flight_delay_model_reference_f1_macro{job="serving-api", model_version="3"}'
+        values: "0.5x5"
+      - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="3"}'
+        values: "0.4x5"
+      - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="3"}'
+        values: "500x5"
+      - series: 'flight_model_label_coverage{job="monitoring-exporter", model_version="3"}'
+        values: "0.6x5"
+      # v4: within 0.05 of its reference, full coverage -> silent
+      - series: 'flight_delay_model_reference_f1_macro{job="serving-api", model_version="4"}'
+        values: "0.5x5"
+      - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="4"}'
+        values: "0.48x5"
+      - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="4"}'
+        values: "500x5"
+      - series: 'flight_model_label_coverage{job="monitoring-exporter", model_version="4"}'
+        values: "0.95x5"
+      # v5: terrible but only 50 labels -> too few to alert on
+      - series: 'flight_delay_model_reference_f1_macro{job="serving-api", model_version="5"}'
+        values: "0.6x5"
+      - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="5"}'
+        values: "0.3x5"
+      - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="5"}'
+        values: "50x5"
+      # v6: below the 0.33 quality gate (no reference loaded -> no drop alert)
+      - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="6"}'
+        values: "0.3x5"
+      - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="6"}'
+        values: "200x5"
+      # v3 subgroups vs overall 0.40: AA is 0.20 below, DL only 0.05
+      - series: 'flight_subgroup_f1_macro{job="monitoring-exporter", model_version="3", group_type="airline", group_value="AA"}'
+        values: "0.2x5"
+      - series: 'flight_subgroup_f1_macro{job="monitoring-exporter", model_version="3", group_type="airline", group_value="DL"}'
+        values: "0.35x5"
+      - series: 'flight_subgroup_f1_macro{job="monitoring-exporter", model_version="3", group_type="origin", group_value="JFK"}'
+        values: "0.26x5"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ModelF1DropVsReference
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: performance
+              model_version: "3"
+            exp_annotations:
+              summary: "Model v3 macro-F1 dropped vs its test score"
+              description: "Latest round macro-F1 is 0.100 below the hold-out test macro-F1."
+              action: "Check the round in MLflow and dashboard 3; consider retraining with the newest labelled data."
+      - eval_time: 1m
+        alertname: ModelF1BelowQualityGate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: performance
+              model_version: "6"
+            exp_annotations:
+              summary: "Model v6 macro-F1 is below the 0.33 quality gate"
+              description: "Latest round macro-F1 is 0.300, below MIN_F1_MACRO used to accept models in training."
+              action: "Roll back with `python -m src.models.registry <previous_version>` or retrain and promote a new model."
+      - eval_time: 1m
+        alertname: SubgroupF1Gap
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: performance
+              job: monitoring-exporter
+              model_version: "3"
+              group_type: airline
+              group_value: AA
+            exp_annotations:
+              summary: "airline AA is served much worse than average"
+              description: "Macro-F1 for airline=AA (model v3) is 0.200, more than 0.15 below the overall macro-F1."
+              action: "Review the subgroup on dashboard 3; check for drift in that carrier/airport and whether it is under-represented in training."
+      - eval_time: 1m
+        alertname: LowLabelCoverage
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: performance
+              model_version: "3"
+            exp_annotations:
+              summary: "Less than 80% of released labels matched a logged prediction"
+              description: "Label coverage of the latest round is 60%; its metrics may not be representative."
+              action: "Check that the request log covers the round's flights and that the label file uses the expected join keys."
+
+  # --- Monitoring pipeline --------------------------------------------------------
+  - name: fresh drift results and a healthy exporter raise nothing
+    interval: 1m
+    input_series:
+      # the drift job writes a new timestamp every 15 minutes
+      - series: 'flight_feature_drift_last_run_timestamp_seconds{job="monitoring-exporter", instance="monitoring-exporter:9101"}'
+        values: "0x14 900x15 1800x15 2700x15 3600x15"
+      - series: 'flight_monitoring_source_up{job="monitoring-exporter", instance="monitoring-exporter:9101", source="drift"}'
+        values: "1x75"
+      - series: 'up{job="monitoring-exporter", instance="monitoring-exporter:9101"}'
+        values: "1x75"
+    alert_rule_test:
+      - eval_time: 75m
+        alertname: DriftJobStale
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: MonitoringExporterDown
+        exp_alerts: []
+
+  - name: drift results older than 45 minutes fire after 10 minutes
+    interval: 1m
+    input_series:
+      - series: 'flight_feature_drift_last_run_timestamp_seconds{job="monitoring-exporter", instance="monitoring-exporter:9101"}'
+        values: "0x70"
+      - series: 'flight_monitoring_source_up{job="monitoring-exporter", instance="monitoring-exporter:9101", source="drift"}'
+        values: "1x70"
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: DriftJobStale
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: DriftJobStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: monitoring
+              job: monitoring-exporter
+              instance: monitoring-exporter:9101
+            exp_annotations:
+              summary: "Drift detection has not produced results recently"
+              description: "drift.json is missing, unreadable or older than 45 minutes (3 missed 15-minute runs)."
+              action: "Check `docker logs flight-delay-monitoring-jobs` and that reference_sample.parquet exists in the monitoring_data volume."
+
+  - name: missing drift.json and an unreachable exporter fire
+    interval: 1m
+    input_series:
+      - series: 'flight_monitoring_source_up{job="monitoring-exporter", instance="monitoring-exporter:9101", source="drift"}'
+        values: "0x20"
+      - series: 'up{job="monitoring-exporter", instance="monitoring-exporter:9101"}'
+        values: "1 0x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DriftJobStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: monitoring
+              job: monitoring-exporter
+              instance: monitoring-exporter:9101
+              source: drift
+            exp_annotations:
+              summary: "Drift detection has not produced results recently"
+              description: "drift.json is missing, unreadable or older than 45 minutes (3 missed 15-minute runs)."
+              action: "Check `docker logs flight-delay-monitoring-jobs` and that reference_sample.parquet exists in the monitoring_data volume."
+      - eval_time: 5m
+        alertname: MonitoringExporterDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: MonitoringExporterDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: monitoring
+              job: monitoring-exporter
+              instance: monitoring-exporter:9101
+            exp_annotations:
+              summary: "Monitoring exporter is not reachable"
+              description: "Drift and performance metrics are not being scraped, so their alerts cannot fire."
+              action: "Restart the monitoring-exporter service on VM2."

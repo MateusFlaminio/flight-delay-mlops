@@ -26,7 +26,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 | Subgroup monitoring (airline, origin airport) | Done | `evaluation.py` subgroups → exporter → Grafana dashboard 3 |
 | Input feature drift detection | Done | `monitoring-jobs` reruns it every 15 min on the last 7 days of logs → exporter → Grafana dashboard 2 |
 | Performance drift over time | Done | Per-round MLflow runs; Prometheus keeps the exported per-round history for dashboard 3 |
-| **Alerting strategy** | **Missing** | Only recording rules, no alert rules or notifications |
+| Alerting strategy | Done | 11 Prometheus alert rules → Alertmanager → local webhook logger; promtool unit tests in CI; thresholds in `architecture.md` §8 |
 | Technical report | **Missing** | `docs/technical_report.md` is empty |
 | Self- and peer-assessment | Missing | Not in the repository |
 | Bonus: DVC data versioning | Done | Raw data and joined live data versioned on R2 |
@@ -46,15 +46,21 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 - The `--output-metrics` JSON has a top-level `subgroup_min_samples` and, per model, `subgroups: [{group_type, group_value, n_samples, f1_macro, accuracy, recall_macro, recall: {on_time, moderate_delay, severe_delay}}]`, with `null` for a class absent from the group (also left out of `recall_macro`). MLflow gets a `subgroups_round_<id>.json` artifact and the `subgroup_<type>_count` / `subgroup_<type>_f1_macro_min` metrics.
 - Tests are in `tests/test_evaluation.py`. Exported by `src/monitoring/exporter.py` (see above).
 
-### P0: Alerting
-- **Evidence:** `prometheus/rules.yml` defines only recording rules. There is no Alertmanager and there are no Grafana contact points or alert rules.
-- **Fix:** add alert rules for model not ready, a high 5xx rate, prediction PSI above a threshold, any feature drifted for N minutes, a macro-F1 drop versus the reference, a subgroup F1 below a threshold, and low label coverage. Route them to one channel (Grafana contact point or webhook) and document the thresholds and the reasons behind them.
+### ~~P0: Alerting~~ (done 1 Dec 2026)
+- `prometheus/alerts.yml` has 11 rules in four components: serving (API down, model not ready, 5xx > 5 %), drift (live prediction PSI > 0.2, feature drifted for 30 min), performance (macro-F1 drop > 0.05 versus the model's test score, below the 0.33 quality gate, subgroup F1 more than 0.15 below overall, label coverage < 80 %) and monitoring (stale drift job, exporter down). Each rule has a `critical`/`warning` severity and `summary`/`description`/`action` annotations.
+- Alertmanager (`alertmanager/alertmanager.yml`) groups and routes by severity (critical: 10 s / every 1 h, warning: 1 min / every 12 h), with inhibition rules, to `alert-webhook-logger` (`src/monitoring/alert_webhook.py`). That logs each notification and appends it to `alerts.jsonl`. Grafana has an Alertmanager datasource.
+- The API exports `flight_delay_model_reference_f1_macro{model_version}` (the training run's `test_f1_macro`) as the reference for the F1-drop alert.
+- Demonstration: the promtool unit tests in `prometheus/tests/alerts_test.yml` run in the `alert-rules` job of workflow 1, together with `amtool` config and routing checks. `tests/test_alerts.py` checks that every metric an alert reads is produced. Thresholds and the reasons behind them are in `architecture.md` §8.
+
+### P2: Real notification channel
+- Alerts only reach the local webhook logger (container logs and `alerts.jsonl`). Nobody is notified unless they look.
+- **Fix:** add a Discord or Slack receiver to `alertmanager.yml` (`discord_configs` / `slack_configs`), with the webhook URL from VM2's `.env` (for example `ALERT_WEBHOOK_URL`, read through `*_url_file` so it isn't committed). Keep the logger as a second receiver (`continue: true`) so there is still an audit trail.
 
 ### P0: Technical report and assessments
 - `docs/technical_report.md` is empty. It needs the dataset/preprocessing, model and training strategy, pipeline design, monitoring approach, and results/reflection sections. The self- and peer-assessment documents are also not present.
 
 ### P1: Continuous training (bonus)
-- There is no `5_continuous_training.yml` and no trigger from drift or degradation alerts (the plan was a Grafana webhook → `workflow_dispatch`).
+- There is no `5_continuous_training.yml` and no trigger from drift or degradation alerts. Alerts now exist: an Alertmanager receiver for `FeatureDriftDetected` / `ModelF1DropVsReference` could call `workflow_dispatch`.
 - The quality gate is an absolute threshold. There's no champion-vs-challenger comparison against the current `@production` model on the newest labelled data.
 - Retraining doesn't use the newly versioned `data/joined/` data yet.
 
@@ -106,13 +112,13 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 
 ## 5. Infrastructure, CI/CD and security
 
-- **Pin images.** `prom/prometheus:latest`, `grafana/grafana:latest` and `ghcr.io/astral-sh/uv:latest` should be pinned for reproducibility.
+- **Pin images.** `grafana/grafana:latest` and `ghcr.io/astral-sh/uv:latest` should be pinned for reproducibility (Prometheus `v3.16.0` and Alertmanager `v0.35.1` are pinned, and CI uses the same tags).
 - **Container hardening.** The serving image runs as root and the compose services have no resource limits.
 - **Example secrets.** `infrastructure/vm2_production/.env.example` contains a real-looking Grafana password, and the VM1 example has `changeme123`. Use obvious placeholders.
 - **Test coverage.** `pytest-cov` is installed but CI doesn't report coverage or enforce a threshold.
 - **Duplicated smoke tests.** Workflows 2 and 3 run the same health and inference check. Workflow 3 could instead compare staging against production on a fixed labelled sample (a shadow or champion/challenger check).
 - **Rollback.** If the health check fails after deployment, workflow 4 doesn't roll back to the previous `:production` image or model version. Add an automatic rollback step, or document the manual procedure (`python -m src.models.registry <previous_version>`).
-- **Integration test.** No test brings up the VM2 compose stack, for example to check the Prometheus rules (`promtool check rules`) or the dashboard JSON.
+- **Integration test.** No test brings up the VM2 compose stack. Prometheus rules and the Alertmanager config are checked and unit-tested with `promtool` / `amtool` in workflow 1, but the dashboard JSON is only checked by `tests/test_exporter.py`.
 - **Branch protection / required reviews.** These are described in the work plan. Confirm they're enabled on `main` and `dev`.
 
 ---
@@ -122,4 +128,4 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 - `README.md`, `docs/architecture.md`, `docs/dvc_live.md` and `docs/dataset_versioning.md` were rewritten or updated on 30 November 2026.
 - The workflow names in `docs/work_plan/` (`ci.yml` / `cd.yml`) are out of date. The work plans are historical, so leaving them is acceptable.
 - `docs/api_reference.md` documents only the request log. Add the request/response schemas for `/classify`, `/labels` and `/health` and the error codes (422/500/503).
-- Document the alert thresholds and the reasons for them once alerting exists. This is a grading point.
+- ~~Document the alert thresholds and the reasons for them.~~ Done in `architecture.md` §8 (Alerting).

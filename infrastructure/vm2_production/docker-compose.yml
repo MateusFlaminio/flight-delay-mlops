@@ -83,14 +83,55 @@ services:
     networks:
       - mlops_network
 
+  # Local notification channel: logs every Alertmanager notification and appends it
+  # to alerts.jsonl in the alerts_log volume (see docs/architecture.md, section 8)
+  alert-webhook-logger:
+    image: ${IMAGE_REPOSITORY:-flight-delay-api}:production
+    container_name: flight-delay-alert-webhook
+    restart: unless-stopped
+    environment:
+      - ALERT_LOG_DIR=/data/alerts
+      - ALERT_WEBHOOK_PORT=9102
+    volumes:
+      - alerts_log:/data/alerts
+    command: ["python", "-m", "src.monitoring.alert_webhook"]
+    expose:
+      - "9102"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9102/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - mlops_network
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    container_name: alertmanager
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    networks:
+      - mlops_network
+    restart: unless-stopped
+    depends_on:
+      - alert-webhook-logger
+
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.16.0
     container_name: prometheus
     ports:
       - "9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/rules.yml:/etc/prometheus/rules.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
@@ -103,6 +144,7 @@ services:
     depends_on:
       - serving-api
       - monitoring-exporter
+      - alertmanager
 
   grafana:
     image: grafana/grafana:latest
@@ -132,3 +174,5 @@ volumes:
   grafana_data:
   request_logs:
   monitoring_data:
+  alertmanager_data:
+  alerts_log:

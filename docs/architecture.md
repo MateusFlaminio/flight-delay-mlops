@@ -53,7 +53,8 @@ flowchart LR
 | Self-hosted runner `VM1` | VM1 | Training and staging workflows |
 | dvc-worker | VM1 | Cron-driven job that joins inference logs with labels and versions them |
 | serving-api | VM2 | FastAPI batch inference service |
-| Prometheus + Grafana | VM2 | Metrics, recording rules, dashboards |
+| Prometheus + Grafana | VM2 | Metrics, recording and alert rules, dashboards |
+| Alertmanager + alert-webhook-logger | VM2 | Routes firing alerts by severity to the local notification channel |
 | Self-hosted runner `VM2` | VM2 | Production deployment workflow |
 
 The VMs live inside the DEI network and are not reachable from GitHub, which is why
@@ -207,7 +208,7 @@ labels file ─► docker exec monitoring-jobs … evaluation ─► monitoring_
                                                          monitoring-exporter :9101 ◄─┘ ◄── Prometheus ◄── Grafana 2 & 3
 ```
 
-- `monitoring-jobs` and `monitoring-exporter` run the same image as `serving-api`, and workflow 4 deploys all three.
+- `monitoring-jobs`, `monitoring-exporter` and `alert-webhook-logger` run the same image as `serving-api`, and workflow 4 deploys them (and restarts Prometheus and Alertmanager to load rule changes).
   They share the named volume `monitoring_data`. It's a named volume rather than a bind mount because the
   runner's checkout (`git clean -ffdx`) would delete git-ignored files under `data/`.
 - `src/monitoring/exporter.py` re-reads the files on every scrape and holds no state. If a file is missing or broken,
@@ -240,7 +241,68 @@ docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --r
   --output-metrics /data/monitoring/rounds/round_3.json
 ```
 
-> **Status:** no alert rules exist yet. See [`improvements.md`](improvements.md).
+### Alerting
+
+```
+Prometheus (prometheus/alerts.yml, evaluated every 15 s)
+  └─► Alertmanager :9093 (alertmanager/alertmanager.yml: group, route by severity, inhibit)
+        └─► alert-webhook-logger :9102/alerts ─► `docker logs flight-delay-alert-webhook`
+                                               └► alerts_log volume: alerts.jsonl
+Grafana ─► Alertmanager datasource (Alerting > Alert rules / Silences)
+```
+
+**Strategy.** Alerts fire on symptoms that need a human decision, not on every metric
+that moves. There are two severities:
+
+- **critical**: users are affected now (API down, no model, errors), or the model is below
+  the training quality gate. Sent within 10 s and repeated every hour.
+- **warning**: data or model health is degrading (drift, an F1 drop, a subgroup gap, a
+  stale monitoring job). Someone should review it within a day. Sent after 1 min and
+  repeated every 12 h, because round and drift gauges stay set until the next run.
+
+Every rule has a `component` label (`serving`, `drift`, `performance`, `monitoring`) and
+`summary` / `description` / `action` annotations, so each notification says what to do.
+Alertmanager groups notifications by `alertname` + `component`. Inhibition stops
+consequences from paging on top of their cause: `ServingApiDown` silences `ModelNotReady`
+and `HighServerErrorRate`, `MonitoringExporterDown` silences `DriftJobStale`, and
+`ModelF1BelowQualityGate` silences `ModelF1DropVsReference` for the same version. Sandbox
+traffic never feeds an alert: the PSI alert only reads `mode="live"`, and drift and
+evaluation already drop sandbox rows.
+
+| Alert | Condition | For | Severity | Why this threshold |
+| ----- | --------- | --- | -------- | ------------------ |
+| `ServingApiDown` | `up{job="serving-api"} == 0` | 2m | critical | 8 missed scrapes, so a restart blip doesn't page |
+| `ModelNotReady` | `flight_delay_model_ready == 0` | 2m | critical | `/classify` returns 503; 2 min is longer than the container `start_period` and the model load |
+| `HighServerErrorRate` | 5xx share of non-`/metrics` requests over 5 min > 5 %, with at least 0.1 req/s | 5m | critical | 1 in 20 failing batches breaks the evaluation client; the minimum rate stops 1 failure out of 2 requests from paging |
+| `PredictionDistributionShift` | live prediction PSI (recording rule, 15 min window, ≥ 30 predictions) > 0.2 | 15m | warning | PSI > 0.2 is the usual "major shift" cut-off, and it matches `DEFAULT_PSI_THRESHOLD` in `drift_detection.py` |
+| `FeatureDriftDetected` | `max by (feature) (flight_feature_drifted) == 1` | 30m | warning | The drift job runs every 15 min, so the feature has to drift in consecutive runs; one alert per feature, not per test |
+| `ModelF1DropVsReference` | reference test macro-F1 − round macro-F1 > 0.05, with ≥ 100 labelled flights | 0 | warning | A 5-point drop is beyond round-to-round noise at 100+ labels. Round metrics change only once per round, so `for` adds nothing |
+| `ModelF1BelowQualityGate` | round macro-F1 < 0.33, with ≥ 100 labelled flights | 0 | critical | The same floor as `MIN_F1_MACRO`, which every model has to pass in training. Below it, roll back or retrain |
+| `SubgroupF1Gap` | airline/origin macro-F1 more than 0.15 below the overall macro-F1 (groups already need ≥ 30 flights) | 0 | warning | Fairness: a carrier or airport that is served much worse than average. A relative gap stays meaningful as overall F1 moves |
+| `LowLabelCoverage` | `flight_model_label_coverage < 0.8` | 0 | warning | If under 80 % of released labels join to a logged prediction, the round's metrics aren't representative (logging or join bug) |
+| `DriftJobStale` | last drift run > 45 min ago, or `drift.json` missing/unreadable | 10m | warning | 3 missed 15-min runs means drift monitoring is blind |
+| `MonitoringExporterDown` | `up{job="monitoring-exporter"} == 0` | 5m | warning | Without the exporter, every drift and performance alert silently stops |
+
+The reference for `ModelF1DropVsReference` is `flight_delay_model_reference_f1_macro{model_version}`.
+`serving-api` sets it from the loaded model's training run metric `test_f1_macro`, next to the
+reference prediction shares.
+
+**Demonstration and tests.** `prometheus/tests/alerts_test.yml` feeds synthetic series to
+each rule with promtool. It checks that the alert fires above its threshold (after its `for`)
+and stays silent just below it. It also checks that sandbox traffic, low traffic and small
+rounds don't fire. The `alert-rules` job in workflow 1 runs it with `promtool check rules`,
+`amtool check-config` and an `amtool config routes test` per severity. `tests/test_alerts.py`
+checks that every metric an alert reads is actually produced (by the exporter, the API or a
+recording rule) and that every alert has a promtool test. Run the tests locally with:
+
+```bash
+docker run --rm -v "$PWD/infrastructure/vm2_production/prometheus:/prom" -w /prom \
+  --entrypoint promtool prom/prometheus:v3.16.0 test rules tests/alerts_test.yml
+```
+
+To see a notification on a running stack without touching live traffic, send a test alert:
+`docker exec alertmanager amtool --alertmanager.url=http://localhost:9093 alert add alertname=Test severity=warning component=monitoring`.
+Then `docker logs flight-delay-alert-webhook` shows it.
 
 ## 9. Configuration reference
 
@@ -254,6 +316,7 @@ docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --r
 | `REQUEST_LOG_DIR` | serving, evaluation | `request_logs` locally, `/data/request_logs` in the container |
 | `MONITORING_DIR` | exporter | `data/monitoring` locally, `/data/monitoring` (volume `monitoring_data`) on VM2 |
 | `EXPORTER_PORT` | exporter | `9101` |
+| `ALERT_LOG_DIR` / `ALERT_WEBHOOK_PORT` | alert-webhook-logger | `data/alerts` locally, `/data/alerts` (volume `alerts_log`) on VM2 / `9102` |
 | `DRIFT_INTERVAL_SECONDS` / `DRIFT_WINDOW_DAYS` | `monitoring-jobs` (VM2 compose) | `900` / `7` |
 | `INFERENCE_LOG_DIR` | serving | `/app/data/inference` |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | training container, dvc-worker | DVC R2 credentials |
