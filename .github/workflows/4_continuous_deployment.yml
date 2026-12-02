@@ -2,12 +2,11 @@
 name: 4 - MLOps Continuous Deployment
 
 on:
-  workflow_run:
-    workflows: ["3 - MLOps Continuous Staging"]
-    branches: [ main ]
-    types:
-      - completed
-  workflow_dispatch: # allows manual triggering of the pipeline
+  workflow_dispatch: # dispatched by stage 3, or triggered manually
+    inputs:
+      sha:
+        description: Commit to deploy (defaults to the selected ref)
+        type: string
 
 env:
   REGISTRY: ${{ vars.REGISTRY }}
@@ -16,6 +15,7 @@ env:
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
   GF_SECURITY_ADMIN_USER: ${{ vars.GF_SECURITY_ADMIN_USER }}
   GF_SECURITY_ADMIN_PASSWORD: ${{ secrets.GF_SECURITY_ADMIN_PASSWORD }}
+  SOURCE_SHA: ${{ inputs.sha || github.sha }}
 
 permissions:
   contents: read
@@ -29,13 +29,13 @@ jobs:
   deploy-prod:
     name: Deploy to Production
     runs-on: [self-hosted, VM2]
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.ref_name == 'main' }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ env.SOURCE_SHA }}
 
       - name: Set lowercase image repository
         run: |
@@ -51,8 +51,8 @@ jobs:
 
       - name: Promote tested image to production
         run: |
-          docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
-          docker tag "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}" "${IMAGE_REPOSITORY}:production"
+          docker pull "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}"
+          docker tag "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}" "${IMAGE_REPOSITORY}:production"
           docker push "${IMAGE_REPOSITORY}:production"
 
       - name: Pull and Deploy Production Stack
