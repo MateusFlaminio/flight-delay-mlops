@@ -40,6 +40,8 @@ services:
       - MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI}
       - REQUEST_LOG_DIR=/data/request_logs
       - MONITORING_DIR=/data/monitoring
+      # No git in the image; silence GitPython's banner when evaluation logs to MLflow
+      - GIT_PYTHON_REFRESH=quiet
       - DRIFT_INTERVAL_SECONDS=${DRIFT_INTERVAL_SECONDS:-900}
       - DRIFT_WINDOW_DAYS=${DRIFT_WINDOW_DAYS:-7}
     volumes:

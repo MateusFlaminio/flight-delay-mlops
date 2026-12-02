@@ -60,9 +60,10 @@ jobs:
           echo "Pulling production image on VM2..."
           docker compose -f infrastructure/vm2_production/docker-compose.yml pull serving-api monitoring-jobs monitoring-exporter alert-webhook-logger
           echo "Starting production serving-api and monitoring containers on VM2..."
-          docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --remove-orphans serving-api monitoring-jobs monitoring-exporter alert-webhook-logger alertmanager prometheus
-          # Bind-mounted rule/routing files don't recreate the containers; restart to load changes
-          docker compose -f infrastructure/vm2_production/docker-compose.yml restart prometheus alertmanager
+          docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --remove-orphans serving-api monitoring-jobs monitoring-exporter alert-webhook-logger alertmanager prometheus grafana
+          # Bind-mounted rule/routing/provisioning files don't recreate the containers; restart to
+          # load changes (Grafana reads provisioned datasources, e.g. Alertmanager, only at startup)
+          docker compose -f infrastructure/vm2_production/docker-compose.yml restart prometheus alertmanager grafana
 
       - name: Verify Live Service Health
         run: |

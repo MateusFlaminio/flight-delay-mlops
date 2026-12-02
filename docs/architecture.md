@@ -208,7 +208,7 @@ labels file ─► docker exec monitoring-jobs … evaluation ─► monitoring_
                                                          monitoring-exporter :9101 ◄─┘ ◄── Prometheus ◄── Grafana 2 & 3
 ```
 
-- `monitoring-jobs`, `monitoring-exporter` and `alert-webhook-logger` run the same image as `serving-api`, and workflow 4 deploys them (and restarts Prometheus and Alertmanager to load rule changes).
+- `monitoring-jobs`, `monitoring-exporter` and `alert-webhook-logger` run the same image as `serving-api`, and workflow 4 deploys them (and restarts Prometheus, Alertmanager and Grafana to load rule, routing and provisioning changes).
   They share the named volume `monitoring_data`. It's a named volume rather than a bind mount because the
   runner's checkout (`git clean -ffdx`) would delete git-ignored files under `data/`.
 - `src/monitoring/exporter.py` re-reads the files on every scrape and holds no state. If a file is missing or broken,
@@ -229,12 +229,12 @@ labels file ─► docker exec monitoring-jobs … evaluation ─► monitoring_
 uv run python -m src.monitoring.drift_detection --save-reference-sample reference_sample.parquet
 # on VM2
 docker cp reference_sample.parquet flight-delay-monitoring-jobs:/data/monitoring/reference_sample.parquet
-docker compose -f infrastructure/vm2_production/docker-compose.yml restart prometheus  # load the new scrape job
 ```
 
 **Per round**, once labels are released:
 
 ```bash
+docker exec flight-delay-monitoring-jobs mkdir -p /data/monitoring/labels  # docker cp needs it
 docker cp labels_round3.csv flight-delay-monitoring-jobs:/data/monitoring/labels/
 docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --round-id 3 \
   --labels /data/monitoring/labels/labels_round3.csv --log-dir /data/request_logs \
