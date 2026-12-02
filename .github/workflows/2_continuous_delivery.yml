@@ -36,7 +36,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ env.SOURCE_SHA }}
 
       - name: Set lowercase image repository
         run: |
@@ -52,7 +52,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull training image
-        run: docker pull "${TRAINING_IMAGE}:${{ github.event.workflow_run.head_sha || github.sha }}"
+        run: docker pull "${TRAINING_IMAGE}:${{ env.SOURCE_SHA }}"
 
       - name: Train Model in container and Mark as Staging
         env:
@@ -74,10 +74,10 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_EXPERIMENT_NAME \
             -e MLFLOW_MODEL_NAME \
-            "${TRAINING_IMAGE}:${{ github.event.workflow_run.head_sha || github.sha }}" --sample-frac 0.1 --stage
+            "${TRAINING_IMAGE}:${{ env.SOURCE_SHA }}" --sample-frac 0.1 --stage
 
       - name: Pull serving image
-        run: docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
+        run: docker pull "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}"
 
       - name: Run serving container
         env:
@@ -91,7 +91,7 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-            "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
+            "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}"
 
       - name: Run functional and shadow tests
         run: |
@@ -121,7 +121,7 @@ jobs:
       - name: Push Staging Serving Image
         if: success()
         run: |
-          docker tag "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}" "${IMAGE_REPOSITORY}:staging"
+          docker tag "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}" "${IMAGE_REPOSITORY}:staging"
           docker push "${IMAGE_REPOSITORY}:staging"
 
       - name: Remove serving container
@@ -131,12 +131,12 @@ jobs:
       # Chained with workflow_dispatch rather than workflow_run, so the next stage
       # receives the commit that was actually built.
       - name: Trigger Continuous Staging
+        if: ${{ env.SOURCE_BRANCH == 'main' || env.SOURCE_BRANCH == 'dev' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           curl --fail-with-body -sS -X POST \
             -H "Authorization: Bearer ${GITHUB_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/3_continuous_staging.yml/dispatches" \
-            -d "{\"ref\":\"${DEFAULT_BRANCH}\",\"inputs\":{\"sha\":\"${SOURCE_SHA}\",\"branch\":\"${SOURCE_BRANCH}\"}}"
+            -d "{\"ref\":\"${SOURCE_BRANCH}\",\"inputs\":{\"sha\":\"${SOURCE_SHA}\",\"branch\":\"${SOURCE_BRANCH}\"}}"
