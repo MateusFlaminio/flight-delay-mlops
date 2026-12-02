@@ -31,8 +31,8 @@ stages:
       size: 7082
     - path: src/features/build_features.py
       hash: md5
-      md5: 15deef11730e6cf0b8a4b56ecb059b9b
-      size: 30730
+      md5: bb4fcf978c9d29920444e65371eb4714
+      size: 27937
     params:
       params.yaml:
         features:
