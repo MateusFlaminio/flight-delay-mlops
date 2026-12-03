@@ -1,0 +1,163 @@
+# Alert rules for the flight delay service on VM2.
+#
+# Every rule carries:
+#   labels:      severity  critical = user-facing outage or a model below the training
+#                                     quality gate; act now (notify every hour)
+#                          warning  = model/data health degraded; review within a day
+#                                     (notify every 12 h)
+#                component serving | drift | performance | monitoring (Alertmanager
+#                          groups notifications by alertname + component)
+#   annotations: summary, description, action
+#
+# Thresholds and the reasons behind them are documented in docs/architecture.md
+# (section 8, "Alerting"). Unit tests: tests/alerts_test.yml (`promtool test rules`),
+# run by the alert-rules job in .github/workflows/1_continuous_integration.yml.
+# Sandbox traffic (mode="sandbox") never feeds an alert.
+
+groups:
+  - name: flight_delay_serving
+    rules:
+      - alert: ServingApiDown
+        expr: up{job="serving-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: serving
+        annotations:
+          summary: "Serving API is not reachable"
+          description: "Prometheus could not scrape {{ $labels.instance }} for 2 minutes."
+          action: "Check `docker compose ps` / `docker logs flight-delay-api` on VM2 and restart the serving-api service."
+
+      - alert: ModelNotReady
+        expr: flight_delay_model_ready{job="serving-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: serving
+        annotations:
+          summary: "Serving API has no model loaded"
+          description: "flight_delay_model_ready has been 0 for 2 minutes, so /classify returns 503."
+          action: "Check that MLflow on VM1 is reachable and that the @production alias exists; then restart serving-api."
+
+      - alert: HighServerErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{job="serving-api", handler!="/metrics", status="5xx"}[5m]))
+            / sum(rate(http_requests_total{job="serving-api", handler!="/metrics"}[5m]))
+          ) > 0.05
+          and
+          sum(rate(http_requests_total{job="serving-api", handler!="/metrics"}[5m])) >= 0.1
+        for: 5m
+        labels:
+          severity: critical
+          component: serving
+        annotations:
+          summary: "More than 5% of API requests fail with 5xx"
+          description: "5xx share over the last 5 minutes is {{ $value | humanizePercentage }}."
+          action: "Read the serving-api logs for the failing handler; roll back to the previous model version if a new model causes it."
+
+  - name: flight_delay_drift
+    rules:
+      - alert: PredictionDistributionShift
+        expr: flight_delay_prediction_distribution_psi{mode="live"} > 0.2
+        for: 15m
+        labels:
+          severity: warning
+          component: drift
+        annotations:
+          summary: "Predicted class mix differs from the training reference (PSI > 0.2)"
+          description: "Live prediction PSI over the last 15 minutes is {{ $value | printf \"%.3f\" }} (major shift above 0.2)."
+          action: "Compare dashboard 1 class shares with the reference; check input drift (dashboard 2) before retraining."
+
+      - alert: FeatureDriftDetected
+        expr: max by (feature) (flight_feature_drifted) == 1
+        for: 30m
+        labels:
+          severity: warning
+          component: drift
+        annotations:
+          summary: "Input feature {{ $labels.feature }} has drifted"
+          description: "{{ $labels.feature }} exceeded its drift threshold in consecutive drift runs (30 minutes)."
+          action: "Inspect dashboard 2 for the feature; if the shift is real and persistent, schedule retraining on recent data."
+
+  - name: flight_delay_performance
+    rules:
+      - alert: ModelF1DropVsReference
+        expr: |
+          (
+            max by (model_version) (flight_delay_model_reference_f1_macro)
+            - on(model_version)
+            max by (model_version) (flight_model_f1_macro)
+          ) > 0.05
+          and on(model_version)
+          max by (model_version) (flight_model_n_samples) >= 100
+        labels:
+          severity: warning
+          component: performance
+        annotations:
+          summary: "Model v{{ $labels.model_version }} macro-F1 dropped vs its test score"
+          description: "Latest round macro-F1 is {{ $value | printf \"%.3f\" }} below the hold-out test macro-F1."
+          action: "Check the round in MLflow and dashboard 3; consider retraining with the newest labelled data."
+
+      - alert: ModelF1BelowQualityGate
+        expr: |
+          max by (model_version) (flight_model_f1_macro) < 0.33
+          and on(model_version)
+          max by (model_version) (flight_model_n_samples) >= 100
+        labels:
+          severity: critical
+          component: performance
+        annotations:
+          summary: "Model v{{ $labels.model_version }} macro-F1 is below the 0.33 quality gate"
+          description: "Latest round macro-F1 is {{ $value | printf \"%.3f\" }}, below MIN_F1_MACRO used to accept models in training."
+          action: "Roll back with `python -m src.models.registry <previous_version>` or retrain and promote a new model."
+
+      - alert: SubgroupF1Gap
+        expr: |
+          flight_subgroup_f1_macro
+          < on(model_version) group_left()
+          (max by (model_version) (flight_model_f1_macro) - 0.15)
+        labels:
+          severity: warning
+          component: performance
+        annotations:
+          summary: "{{ $labels.group_type }} {{ $labels.group_value }} is served much worse than average"
+          description: "Macro-F1 for {{ $labels.group_type }}={{ $labels.group_value }} (model v{{ $labels.model_version }}) is {{ $value | printf \"%.3f\" }}, more than 0.15 below the overall macro-F1."
+          action: "Review the subgroup on dashboard 3; check for drift in that carrier/airport and whether it is under-represented in training."
+
+      - alert: LowLabelCoverage
+        expr: max by (model_version) (flight_model_label_coverage) < 0.8
+        labels:
+          severity: warning
+          component: performance
+        annotations:
+          summary: "Less than 80% of released labels matched a logged prediction"
+          description: "Label coverage of the latest round is {{ $value | humanizePercentage }}; its metrics may not be representative."
+          action: "Check that the request log covers the round's flights and that the label file uses the expected join keys."
+
+  - name: flight_delay_monitoring
+    rules:
+      - alert: DriftJobStale
+        expr: |
+          (time() - flight_feature_drift_last_run_timestamp_seconds) > 2700
+          or
+          flight_monitoring_source_up{source="drift"} == 0
+        for: 10m
+        labels:
+          severity: warning
+          component: monitoring
+        annotations:
+          summary: "Drift detection has not produced results recently"
+          description: "drift.json is missing, unreadable or older than 45 minutes (3 missed 15-minute runs)."
+          action: "Check `docker logs flight-delay-monitoring-jobs` and that reference_sample.parquet exists in the monitoring_data volume."
+
+      - alert: MonitoringExporterDown
+        expr: up{job="monitoring-exporter"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          component: monitoring
+        annotations:
+          summary: "Monitoring exporter is not reachable"
+          description: "Drift and performance metrics are not being scraped, so their alerts cannot fire."
+          action: "Restart the monitoring-exporter service on VM2."

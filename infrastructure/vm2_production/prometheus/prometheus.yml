@@ -4,6 +4,13 @@ global:
 
 rule_files:
   - "/etc/prometheus/rules.yml"
+  - "/etc/prometheus/alerts.yml"
+
+# Firing alerts go to Alertmanager, which routes them (alertmanager/alertmanager.yml)
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
 
 scrape_configs:
   # Scrape Prometheus itself
@@ -17,3 +24,12 @@ scrape_configs:
     static_configs:
       # We use the Docker service name 'serving-api' to route internally
       - targets: ['serving-api:8000']
+
+  # Offline monitoring results: input drift and per-round/subgroup performance
+  - job_name: 'monitoring-exporter'
+    static_configs:
+      - targets: ['monitoring-exporter:9101']
+
+  - job_name: 'alertmanager'
+    static_configs:
+      - targets: ['alertmanager:9093']

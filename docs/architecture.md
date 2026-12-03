@@ -1,0 +1,325 @@
+# Architecture
+
+This document describes how the flight delay severity system is built: data, model,
+serving, CI/CD, and monitoring. For the assignment itself see
+[`project_statement.md`](project_statement.md); for known gaps see
+[`improvements.md`](improvements.md).
+
+## 1. Overview
+
+```mermaid
+flowchart LR
+    dev[Developer] -->|push / PR| gh[GitHub repo]
+    gh --> ci[GitHub Actions<br/>hosted runners]
+    ci -->|training & serving images| ghcr[(GHCR)]
+
+    subgraph VM1 [VM1 - tracking]
+        r1[Self-hosted runner VM1]
+        mlflow[MLflow server :5000]
+        pg[(PostgreSQL)]
+        art[(Artifact volume)]
+        dvcw[dvc-worker job]
+        mlflow --- pg
+        mlflow --- art
+    end
+
+    subgraph VM2 [VM2 - production]
+        r2[Self-hosted runner VM2]
+        api[serving-api :8080]
+        prom[Prometheus :9090]
+        graf[Grafana :3000]
+        prom -->|scrape /metrics| api
+        graf --> prom
+    end
+
+    r2_remote[(Cloudflare R2<br/>DVC remote)]
+
+    ghcr --> r1
+    ghcr --> r2
+    r1 -->|train, register, @staging| mlflow
+    r1 -->|dvc pull| r2_remote
+    api -->|load model @production| mlflow
+    eval[Course evaluation server] -->|POST /classify, /labels| api
+    api -.->|inference + label logs<br/>pulled by rsync every 30 min| dvcw
+    dvcw -->|dvc push joined data| r2_remote
+```
+
+| Component | Where | Role |
+| --------- | ----- | ---- |
+| GitHub + Actions | cloud | Source control, CI (lint, tests, image builds) |
+| GHCR | cloud | Docker images `training` and `serving` (`:<sha>`, `:staging`, `:production`) |
+| Cloudflare R2 (`s3://dvc-laia`) | cloud | DVC remote for raw, processed and joined data |
+| MLflow + PostgreSQL | VM1 | Experiment tracking, artifact store, Model Registry |
+| Self-hosted runner `VM1` | VM1 | Training and staging workflows |
+| dvc-worker | VM1 | Cron-driven job that joins inference logs with labels and versions them |
+| serving-api | VM2 | FastAPI batch inference service |
+| Prometheus + Grafana | VM2 | Metrics, recording and alert rules, dashboards |
+| Alertmanager + alert-webhook-logger | VM2 | Routes firing alerts by severity to the local notification channel |
+| Self-hosted runner `VM2` | VM2 | Production deployment workflow |
+
+The VMs live inside the DEI network and are not reachable from GitHub, which is why
+training and deployment use self-hosted runners.
+
+## 2. Data pipeline
+
+Defined in `dvc.yaml`; reproduced with `uv run dvc repro`.
+
+```
+data/raw/bts_22_23.csv  (DVC-tracked, 2022-01 .. 2023-12)
+  └─ preprocess      src/data/preprocess.py
+       → data/processed/flights_clean.parquet   (~13.3 M flights)
+  └─ build_features  src/features/build_features.py
+       → data/processed/features.parquet
+       → data/processed/feature_builder.joblib
+```
+
+**Preprocessing** (`src/data/preprocess.py`) reads the CSV in 250k-row chunks,
+validates the required columns, drops cancelled, diverted and unlabelled flights,
+and maps `ARR_DELAY_GROUP` to `ARR_DELAY_CLASS`:
+
+| `ARR_DELAY_GROUP` | Meaning | Class |
+| ----------------- | ------- | ----- |
+| −2, −1, 0 | early or < 15 min late | 1 = `on_time` |
+| 1 – 3 | 15 – 59 min | 2 = `moderate_delay` |
+| 4 – 12 | ≥ 60 min | 3 = `severe_delay` |
+
+`parse_flight_dates` accepts both ISO (`2022-01-03`) and raw BTS
+(`1/3/2022 12:00:00 AM`) dates and raises on anything else.
+
+**Leakage control.** The model only ever receives the 10 fields of
+`serving/schemas.py::FlightRecord`, which are all known before departure:
+`DAY_OF_WEEK, FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, ORIGIN_CITY_NAME, DEST,
+DEST_CITY_NAME, CRS_DEP_TIME, CRS_ARR_TIME, DISTANCE`. `INPUT_COLUMNS` in
+`src/models/train.py` must equal this list, and a test enforces it. `DEP_DELAY_GROUP`
+and `ARR_DELAY_GROUP` are never features.
+
+## 3. Features
+
+`FlightFeatures` (`src/features/build_features.py`) is a scikit-learn transformer and
+the first step of the model pipeline, so it is fit on training data only.
+
+| Group | Features | Learned in `fit`? |
+| ----- | -------- | ----------------- |
+| Departure time | `DEP_MINUTE`, `DEP_HOUR`, `DEP_SIN`, `DEP_COS` | no |
+| Distance | `DISTANCE` | no |
+| Calendar | `DAY`, `DAY_SIN`, `DAY_COS`, `MONTH`, `MONTH_SIN`, `MONTH_COS` | no |
+| Airport traffic | `ORIGIN_TRAFFIC`, `DEST_TRAFFIC` (share of training flights) | yes — unseen airport → 0 |
+| Categoricals | `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE`, `DEST_STATE` (integer codes, alphabetical) | yes — unseen value → −1 |
+
+Unseen carriers and airports therefore never cause failures at inference time.
+The `build_features` DVC stage also checks every date and HHMM time and stops with a
+CSV report (`date_time_problems.csv`) if any are malformed.
+
+## 4. Training and model registry
+
+`src/models/train.py`:
+
+1. Load `flights_clean.parquet` (the 10 input columns + label as class name).
+2. `holdout_split(test_months=1)`: the last calendar month is the test set; nothing is shuffled.
+   `MonthlySplit` (expanding-window CV by month) is available in `src/data/split.py`.
+3. Pipeline: `FlightFeatures` → `HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, class_weight="balanced")`.
+4. Evaluate on the test month: macro-F1 (main metric), accuracy, per-class precision /
+   recall / F1, and predicted-class shares.
+5. Log to MLflow: params, data split info, metrics, classification report, confusion
+   matrix, `data_md5` tag (from `dvc.lock`), `quality_gate` tag; Git commit is logged by MLflow.
+6. **Quality gate:** macro-F1 ≥ `MIN_F1_MACRO` (default 0.33; always predicting
+   `on_time` scores ≈ 0.29) and every class ≥ 1 % of predictions. On failure the run
+   is logged but no model is registered.
+7. Register the model (cloudpickle, `code_paths=[src]` so it loads without the repo),
+   then optionally set `@staging` (`--stage`) or `@production` (`--promote`).
+
+**Registry** (`src/models/registry.py`) uses MLflow aliases only:
+
+- `staging` — candidate built and tested by CI/CD.
+- `production` — the version the API serves. Promotion moves the alias and tags the
+  version with `promoted_at` and `previous_production_version`. Rolling back is the
+  same command with an older version number.
+
+## 5. Serving
+
+`serving/app.py` (FastAPI, port 8000 in the container, 8080 on VM2):
+
+- **Startup:** resolve `models:/<MLFLOW_MODEL_NAME>@<MODEL_ALIAS>` to a fixed version
+  and load it with `mlflow.pyfunc`. If loading fails the service stays up and `/health`
+  returns 503. The training run's predicted-class shares are exported as a reference gauge.
+- **`POST /classify`:** validates with Pydantic (`extra` fields ignored; HHMM and date
+  checks; 422 on invalid input), predicts, maps outputs to label strings, preserves order.
+  Body: `request_id`, `mode` (`live` | `sandbox`, default `live`), `instances`.
+- **`POST /labels`:** stores delayed ground truth (`request_id`, `labels`, optional
+  `outcomes`); returns 500 if it cannot persist so the sender retries.
+- **`GET /health`**, **`GET /metrics`**.
+
+**Logs written per request** (logging failures never break `/classify`):
+
+| Log | Writer | Location | Granularity | Used by |
+| --- | ------ | -------- | ----------- | ------- |
+| `requests-YYYY-MM-DD.jsonl` | `serving/request_log.py` | `REQUEST_LOG_DIR` (named volume `request_logs` on VM2) | one line per flight | drift detection, `src/monitoring/evaluation.py` |
+| `active.jsonl` | `log_inference` (background task) | `INFERENCE_LOG_DIR` (bind mount `data/inference`) | one line per batch | VM1 ingest (`join_and_stage.py`) |
+| `active_labels.jsonl` | `/labels` | `INFERENCE_LOG_DIR` | one line per label request | VM1 ingest |
+
+**Prometheus metrics:** `flight_delay_predictions_total{predicted_class,mode}`,
+`flight_delay_model_ready`, `flight_delay_prediction_reference_share{predicted_class}`,
+plus HTTP request count / latency histograms from `prometheus-fastapi-instrumentator`.
+
+## 6. CI/CD
+
+Workflows are chained with `workflow_run`; each later stage checks out the exact
+commit (`head_sha`) the earlier one built.
+
+| # | Workflow | Runner | Steps | Result |
+| - | -------- | ------ | ----- | ------ |
+| 1 | Continuous Integration | GitHub-hosted | Ruff check + format check → pytest → build/push `training` and `serving` images (`:<sha>`, push skipped on PRs) | Tested images in GHCR |
+| 2 | Continuous Delivery | VM1 | Run training container (`dvc pull` → `dvc repro` → `train --sample-frac 0.1 --stage`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
+| 3 | Continuous Staging | VM1 | Start serving `:<sha>` against `@staging`; health + inference checks; on `main` only: `registry --from-alias staging` | Model `@production` (main only) |
+| 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; `docker compose pull/up serving-api`; health + live `/classify` check | Production API updated |
+
+Concurrency groups (`vm1-staging`, `vm2-production`) prevent overlapping runs on
+the same VM. `dev` exercises stages 1–3 without touching production.
+
+## 7. Delayed labels and data ingestion (VM2 → VM1)
+
+Detailed in [`dvc_live.md`](dvc_live.md).
+
+1. **VM2 hourly cron** (`vm2_setup.sh`): rotates `active.jsonl` / `active_labels.jsonl`
+   into `ready/batch_<ts>.jsonl` / `ready/labels_<ts>.jsonl` (via `.tmp` rename).
+2. **VM1 cron every 30 min** (`dvc_setup.sh`): `rsync --remove-source-files` from VM2
+   `ready/` into `staging/` over SSH (VM1 → VM2 only).
+3. **VM1 cron at :05/:35** runs `ingest.sh` in the `dvc-worker` container:
+   `join_and_stage.py` joins predictions and labels on `request_id`; live rows →
+   `data/joined/`, sandbox → `data/sandbox/`, unmatched → `data/pending/`, length
+   mismatches quarantined. Then `dvc add data/joined`, `dvc push`, and a local Git commit
+   of the pointer file.
+
+## 8. Monitoring and drift detection
+
+| Signal | Source | Where it shows up |
+| ------ | ------ | ----------------- |
+| API health, throughput, latency, 5xx | instrumentator + `flight_delay_model_ready` | Grafana dashboard 1 |
+| Predicted-class mix vs training reference | `flight_delay_predictions_total`, reference gauge; recording rules in `prometheus/rules.yml` compute 15 min shares and a prediction PSI (≥ 30 predictions) | Grafana dashboard 1 |
+| Input feature drift | `src/monitoring/drift_detection.py`: PSI + JS on `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`; KS on `DISTANCE`, `CRS_DEP_TIME`, `CRS_ARR_TIME`; live rows only | `monitoring-jobs` writes `drift.json` every 15 min (last 7 days of logs); exporter → Grafana dashboard 2 |
+| Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with labels on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME`; one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | MLflow; `rounds/round_<id>.json` → exporter → Grafana dashboard 3 (`flight_model_*`) |
+| Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 30) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; exporter → dashboard 3 (`flight_subgroup_*`) |
+
+### Offline monitoring on VM2
+
+```
+request_logs ─► monitoring-jobs (drift every 15 min) ─► monitoring_data:/drift.json ─┐
+labels file ─► docker exec monitoring-jobs … evaluation ─► monitoring_data:/rounds/ ─┤
+                                                         monitoring-exporter :9101 ◄─┘ ◄── Prometheus ◄── Grafana 2 & 3
+```
+
+- `monitoring-jobs`, `monitoring-exporter` and `alert-webhook-logger` run the same image as `serving-api`, and workflow 4 deploys them (and restarts Prometheus, Alertmanager and Grafana to load rule, routing and provisioning changes).
+  They share the named volume `monitoring_data`. It's a named volume rather than a bind mount because the
+  runner's checkout (`git clean -ffdx`) would delete git-ignored files under `data/`.
+- `src/monitoring/exporter.py` re-reads the files on every scrape and holds no state. If a file is missing or broken,
+  `flight_monitoring_source_up{source="drift"|"evaluation"}` drops to 0. The "Monitoring Pipeline Freshness"
+  row on dashboards 2 and 3 shows that value, plus the age of the last drift run and evaluation.
+- Only the newest round file (by `evaluated_at`) is exported. Prometheus keeps the earlier rounds as history, so its retention is raised from the 15-day default to `PROMETHEUS_RETENTION_TIME` (default `1y`). The round JSON files and MLflow runs remain the long-term record.
+- None of this is versioned with DVC. The DVC pipeline (§7, [`dvc_live.md`](dvc_live.md)) only uses the
+  batch logs and `/labels`. Monitoring results live in the `monitoring_data` volume and in MLflow, and
+  training never reads them.
+- To try it locally, run the VM2 compose on your machine, send real flights from `flights_clean.parquet`
+  to `/classify` with `mode="live"`, and score them with their true `ARR_DELAY_CLASS` as a round. Don't do
+  this against VM2: live test traffic would distort production monitoring.
+
+**One-time setup** (reference sample for drift; the job retries every interval until it exists):
+
+```bash
+# where data/processed/flights_clean.parquet exists (locally or VM1)
+uv run python -m src.monitoring.drift_detection --save-reference-sample reference_sample.parquet
+# on VM2
+docker cp reference_sample.parquet flight-delay-monitoring-jobs:/data/monitoring/reference_sample.parquet
+```
+
+**Per round**, once labels are released:
+
+```bash
+docker exec flight-delay-monitoring-jobs mkdir -p /data/monitoring/labels  # docker cp needs it
+docker cp labels_round3.csv flight-delay-monitoring-jobs:/data/monitoring/labels/
+docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --round-id 3 \
+  --labels /data/monitoring/labels/labels_round3.csv --log-dir /data/request_logs \
+  --output-metrics /data/monitoring/rounds/round_3.json
+```
+
+### Alerting
+
+```
+Prometheus (prometheus/alerts.yml, evaluated every 15 s)
+  └─► Alertmanager :9093 (alertmanager/alertmanager.yml: group, route by severity, inhibit)
+        └─► alert-webhook-logger :9102/alerts ─► `docker logs flight-delay-alert-webhook`
+                                               └► alerts_log volume: alerts.jsonl
+Grafana ─► Alertmanager datasource (Alerting > Alert rules / Silences)
+```
+
+**Strategy.** Alerts fire on symptoms that need a human decision, not on every metric
+that moves. There are two severities:
+
+- **critical**: users are affected now (API down, no model, errors), or the model is below
+  the training quality gate. Sent within 10 s and repeated every hour.
+- **warning**: data or model health is degrading (drift, an F1 drop, a subgroup gap, a
+  stale monitoring job). Someone should review it within a day. Sent after 1 min and
+  repeated every 12 h, because round and drift gauges stay set until the next run.
+
+Every rule has a `component` label (`serving`, `drift`, `performance`, `monitoring`) and
+`summary` / `description` / `action` annotations, so each notification says what to do.
+Alertmanager groups notifications by `alertname` + `component`. Inhibition stops
+consequences from paging on top of their cause: `ServingApiDown` silences `ModelNotReady`
+and `HighServerErrorRate`, `MonitoringExporterDown` silences `DriftJobStale`, and
+`ModelF1BelowQualityGate` silences `ModelF1DropVsReference` for the same version. Sandbox
+traffic never feeds an alert: the PSI alert only reads `mode="live"`, and drift and
+evaluation already drop sandbox rows.
+
+| Alert | Condition | For | Severity | Why this threshold |
+| ----- | --------- | --- | -------- | ------------------ |
+| `ServingApiDown` | `up{job="serving-api"} == 0` | 2m | critical | 8 missed scrapes, so a restart blip doesn't page |
+| `ModelNotReady` | `flight_delay_model_ready == 0` | 2m | critical | `/classify` returns 503; 2 min is longer than the container `start_period` and the model load |
+| `HighServerErrorRate` | 5xx share of non-`/metrics` requests over 5 min > 5 %, with at least 0.1 req/s | 5m | critical | 1 in 20 failing batches breaks the evaluation client; the minimum rate stops 1 failure out of 2 requests from paging |
+| `PredictionDistributionShift` | live prediction PSI (recording rule, 15 min window, ≥ 30 predictions) > 0.2 | 15m | warning | PSI > 0.2 is the usual "major shift" cut-off, and it matches `DEFAULT_PSI_THRESHOLD` in `drift_detection.py` |
+| `FeatureDriftDetected` | `max by (feature) (flight_feature_drifted) == 1` | 30m | warning | The drift job runs every 15 min, so the feature has to drift in consecutive runs; one alert per feature, not per test |
+| `ModelF1DropVsReference` | reference test macro-F1 − round macro-F1 > 0.05, with ≥ 100 labelled flights | 0 | warning | A 5-point drop is beyond round-to-round noise at 100+ labels. Round metrics change only once per round, so `for` adds nothing |
+| `ModelF1BelowQualityGate` | round macro-F1 < 0.33, with ≥ 100 labelled flights | 0 | critical | The same floor as `MIN_F1_MACRO`, which every model has to pass in training. Below it, roll back or retrain |
+| `SubgroupF1Gap` | airline/origin macro-F1 more than 0.15 below the overall macro-F1 (groups already need ≥ 30 flights) | 0 | warning | Fairness: a carrier or airport that is served much worse than average. A relative gap stays meaningful as overall F1 moves |
+| `LowLabelCoverage` | `flight_model_label_coverage < 0.8` | 0 | warning | If under 80 % of released labels join to a logged prediction, the round's metrics aren't representative (logging or join bug) |
+| `DriftJobStale` | last drift run > 45 min ago, or `drift.json` missing/unreadable | 10m | warning | 3 missed 15-min runs means drift monitoring is blind |
+| `MonitoringExporterDown` | `up{job="monitoring-exporter"} == 0` | 5m | warning | Without the exporter, every drift and performance alert silently stops |
+
+The reference for `ModelF1DropVsReference` is `flight_delay_model_reference_f1_macro{model_version}`.
+`serving-api` sets it from the loaded model's training run metric `test_f1_macro`, next to the
+reference prediction shares.
+
+**Demonstration and tests.** `prometheus/tests/alerts_test.yml` feeds synthetic series to
+each rule with promtool. It checks that the alert fires above its threshold (after its `for`)
+and stays silent just below it. It also checks that sandbox traffic, low traffic and small
+rounds don't fire. The `alert-rules` job in workflow 1 runs it with `promtool check rules`,
+`amtool check-config` and an `amtool config routes test` per severity. `tests/test_alerts.py`
+checks that every metric an alert reads is actually produced (by the exporter, the API or a
+recording rule) and that every alert has a promtool test. Run the tests locally with:
+
+```bash
+docker run --rm -v "$PWD/infrastructure/vm2_production/prometheus:/prom" -w /prom \
+  --entrypoint promtool prom/prometheus:v3.16.0 test rules tests/alerts_test.yml
+```
+
+To see a notification on a running stack without touching live traffic, send a test alert:
+`docker exec alertmanager amtool --alertmanager.url=http://localhost:9093 alert add alertname=Test severity=warning component=monitoring`.
+Then `docker logs flight-delay-alert-webhook` shows it.
+
+## 9. Configuration reference
+
+| Variable | Used by | Default / example |
+| -------- | ------- | ----------------- |
+| `MLFLOW_TRACKING_URI` | training, serving, registry, evaluation | local `./mlflow.db` if unset; `http://<VM1_IP>:5000` |
+| `MLFLOW_EXPERIMENT_NAME` | training | `flight-delay-baseline` |
+| `MLFLOW_MODEL_NAME` | training, serving, registry | `flight_delay_model` |
+| `MODEL_ALIAS` | serving | `production` (`staging` in CI) |
+| `MIN_F1_MACRO` | training quality gate | `0.33` |
+| `REQUEST_LOG_DIR` | serving, evaluation | `request_logs` locally, `/data/request_logs` in the container |
+| `MONITORING_DIR` | exporter | `data/monitoring` locally, `/data/monitoring` (volume `monitoring_data`) on VM2 |
+| `EXPORTER_PORT` | exporter | `9101` |
+| `ALERT_LOG_DIR` / `ALERT_WEBHOOK_PORT` | alert-webhook-logger | `data/alerts` locally, `/data/alerts` (volume `alerts_log`) on VM2 / `9102` |
+| `DRIFT_INTERVAL_SECONDS` / `DRIFT_WINDOW_DAYS` | `monitoring-jobs` (VM2 compose) | `900` / `7` |
+| `INFERENCE_LOG_DIR` | serving | `/app/data/inference` |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | training container, dvc-worker | DVC R2 credentials |
+| `IMAGE_REPOSITORY` | VM2 compose | `ghcr.io/<owner>/flight-delay-mlops/serving` |
+| `GF_SECURITY_ADMIN_USER` / `_PASSWORD` | Grafana | required |
+| `POSTGRES_USER` / `_PASSWORD` / `_DB`, `MLFLOW_PORT` | VM1 compose | see `infrastructure/vm1_tracking/.env.example` |

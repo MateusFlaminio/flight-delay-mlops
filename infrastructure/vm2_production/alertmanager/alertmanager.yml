@@ -1,0 +1,47 @@
+# Alertmanager routing for VM2. Rules live in prometheus/alerts.yml.
+#
+# One channel: the local webhook logger (src/monitoring/alert_webhook.py), which
+# logs every notification and appends it to alerts.jsonl. Routing by severity only
+# changes how fast and how often a notification is sent:
+#   critical  user-facing outage or a model below the quality gate -> 10 s, every 1 h
+#   warning   drift / performance degradation; the round and drift gauges stay set
+#             until the next run, so repeating more often only adds noise -> every 12 h
+#
+# Check:  amtool check-config alertmanager.yml
+#         amtool config routes test --config.file=alertmanager.yml severity=critical
+
+route:
+  receiver: webhook-logger
+  group_by: [alertname, component]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: webhook-logger
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 1h
+    - matchers: ['severity="warning"']
+      receiver: webhook-logger
+      group_wait: 1m
+      group_interval: 5m
+      repeat_interval: 12h
+
+receivers:
+  - name: webhook-logger
+    webhook_configs:
+      - url: http://alert-webhook-logger:9102/alerts
+        send_resolved: true
+
+inhibit_rules:
+  # If the API is down, "no model" and 5xx alerts add nothing
+  - source_matchers: ['alertname="ServingApiDown"']
+    target_matchers: ['alertname=~"ModelNotReady|HighServerErrorRate"']
+  # If the exporter is down, a stale drift job is a consequence, not a cause
+  - source_matchers: ['alertname="MonitoringExporterDown"']
+    target_matchers: ['alertname="DriftJobStale"']
+  # Below the quality gate already implies a drop versus the reference
+  - source_matchers: ['alertname="ModelF1BelowQualityGate"']
+    target_matchers: ['alertname="ModelF1DropVsReference"']
+    equal: [model_version]

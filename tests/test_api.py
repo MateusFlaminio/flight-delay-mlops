@@ -69,6 +69,7 @@ def test_load_model_loads_resolved_version_once(monkeypatch) -> None:
         "test_pred_share_on_time": 0.75,
         "test_pred_share_moderate_delay": 0.2,
         "test_pred_share_severe_delay": 0.05,
+        "test_f1_macro": 0.48,
     }
     client = SimpleNamespace(
         get_model_version_by_alias=lambda name, alias: SimpleNamespace(
@@ -107,9 +108,16 @@ def test_load_model_loads_resolved_version_once(monkeypatch) -> None:
             "moderate_delay": 0.2,
             "severe_delay": 0.05,
         }
+        reference_f1 = {
+            sample.labels["model_version"]: sample.value
+            for metric in serving_app.MODEL_REFERENCE_F1.collect()
+            for sample in metric.samples
+        }
+        assert reference_f1 == {"7": 0.48}
     finally:
         for label in ("on_time", "moderate_delay", "severe_delay"):
             serving_app.PREDICTION_REFERENCE_SHARE.remove(label)
+        serving_app.MODEL_REFERENCE_F1.clear()
 
 
 def test_model_ready_resets_after_lifespan_shutdown(monkeypatch) -> None:
