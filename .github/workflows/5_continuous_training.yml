@@ -1,0 +1,167 @@
+name: 5 - MLOps Continuous Training
+
+# Retrains the model in the Docker training container, compares it with the model
+# in production and, only if it wins, promotes it and redeploys the API.
+#
+# Started by hand (workflow_dispatch) or by a drift / degradation alert:
+# src/monitoring/alert_webhook.py on VM2 sends a `repository_dispatch` event of
+# type `retrain`. GitHub runs repository_dispatch on the default branch (main).
+#
+# The champion-vs-challenger step is src/models/compare.py. Interface:
+#   python -m src.models.compare --challenger-alias staging --champion-alias production
+#   exit 0 = the challenger wins (promote it; also when there is no @production yet)
+#   exit 1 = keep the champion
+#   any other code = error
+# It may print a one-line reason on its last line of output; it is shown in the job summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: Why this retraining was started
+        type: string
+        default: manual
+  repository_dispatch:
+    types: [retrain]
+
+env:
+  REGISTRY: ${{ vars.REGISTRY }}
+  MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+  MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+  SOURCE_SHA: ${{ github.sha }}
+  SOURCE_BRANCH: ${{ github.ref_name }}
+  RETRAIN_REASON: ${{ github.event.client_payload.alertnames && join(github.event.client_payload.alertnames, ', ') || inputs.reason || 'manual' }}
+
+permissions:
+  actions: write
+  contents: read
+  packages: read
+
+# Same group as workflows 2 and 3: they all use the MLflow registry aliases on VM1
+concurrency:
+  group: vm1-staging
+  cancel-in-progress: false
+
+jobs:
+  retrain:
+    name: Retrain, Compare and Promote
+    runs-on: [self-hosted, VM1]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+
+      - name: Set lowercase image repository
+        run: |
+          repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "TRAINING_IMAGE=${REGISTRY}/${repository}/training" >> "$GITHUB_ENV"
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull training image
+        run: docker pull "${TRAINING_IMAGE}:${SOURCE_SHA}"
+
+      # --stage registers the new version and marks it @staging. The quality gate runs
+      # inside train.py: a model that fails it is not registered and this step fails.
+      - name: Retrain in container and mark as staging
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.DVC_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_SECRET_ACCESS_KEY }}
+        run: |
+          echo "Retraining (reason: ${RETRAIN_REASON})..."
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --network host \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -e AWS_ACCESS_KEY_ID \
+            -e AWS_SECRET_ACCESS_KEY \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_EXPERIMENT_NAME \
+            -e MLFLOW_MODEL_NAME \
+            "${TRAINING_IMAGE}:${SOURCE_SHA}" --stage | tee train.log
+          staged="$(grep -oE 'v[0-9]+ is now @staging' train.log | tail -n1 | cut -d' ' -f1 || true)"
+          echo "STAGED_VERSION=${staged}" >> "$GITHUB_ENV"
+
+      - name: Check that the comparison step exists
+        run: |
+          if [ ! -f src/models/compare.py ]; then
+            echo "::error::src/models/compare.py is missing: the champion-vs-challenger comparison (week 6, Jose) is not implemented yet. The new model stays @staging and production is untouched."
+            exit 1
+          fi
+
+      # The container's entrypoint always trains, so call python directly
+      - name: Compare @staging with @production
+        id: compare
+        run: |
+          set +e
+          docker run --rm \
+            --entrypoint python \
+            --user "$(id -u):$(id -g)" \
+            --network host \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_EXPERIMENT_NAME \
+            -e MLFLOW_MODEL_NAME \
+            "${TRAINING_IMAGE}:${SOURCE_SHA}" \
+            -m src.models.compare --challenger-alias staging --champion-alias production | tee compare.log
+          code="${PIPESTATUS[0]}"
+          set -e
+          echo "REASON_LINE=$(tail -n1 compare.log)" >> "$GITHUB_ENV"
+          case "$code" in
+            0) echo "promote=true" >> "$GITHUB_OUTPUT" ;;
+            1) echo "promote=false" >> "$GITHUB_OUTPUT"; echo "Champion kept: the new model did not win." ;;
+            *) echo "::error::compare exited with code ${code}"; exit "$code" ;;
+          esac
+
+      # Only main may change production (same rule as workflow 3)
+      - name: Promote staging model to production
+        id: promote
+        if: ${{ steps.compare.outputs.promote == 'true' && env.SOURCE_BRANCH == 'main' }}
+        run: |
+          docker run --rm \
+            --entrypoint python \
+            --user "$(id -u):$(id -g)" \
+            --network host \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_MODEL_NAME \
+            "${TRAINING_IMAGE}:${SOURCE_SHA}" \
+            -m src.models.registry --from-alias staging
+
+      # Chained with workflow_dispatch like the other stages. Stage 4 recreates the API,
+      # which loads whatever @production points to.
+      - name: Trigger Continuous Deployment
+        if: ${{ steps.promote.outcome == 'success' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/4_continuous_deployment.yml/dispatches" \
+            -d "{\"ref\":\"${SOURCE_BRANCH}\",\"inputs\":{\"sha\":\"${SOURCE_SHA}\"}}"
+
+      - name: Job summary
+        if: always()
+        env:
+          COMPARE_PROMOTE: ${{ steps.compare.outputs.promote }}
+          PROMOTED: ${{ steps.promote.outcome }}
+        run: |
+          {
+            echo "### Continuous training"
+            echo "- Trigger: \`${GITHUB_EVENT_NAME}\`, reason: ${RETRAIN_REASON}"
+            echo "- New model version (@staging): ${STAGED_VERSION:-none}"
+            echo "- Challenger wins: ${COMPARE_PROMOTE:-not compared}"
+            [ -z "${REASON_LINE:-}" ] || echo "- Comparison: ${REASON_LINE}"
+            echo "- Promoted and redeploy started: ${PROMOTED:-skipped}"
+          } >> "$GITHUB_STEP_SUMMARY"

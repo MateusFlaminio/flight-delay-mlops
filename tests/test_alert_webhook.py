@@ -8,7 +8,13 @@ import urllib.request
 import pytest
 
 from src.monitoring import alert_webhook
-from src.monitoring.alert_webhook import make_server, summarize
+from src.monitoring.alert_webhook import (
+    RetrainConfig,
+    make_server,
+    maybe_dispatch_retrain,
+    retrain_alertnames,
+    summarize,
+)
 
 PAYLOAD = {
     "version": "4",
@@ -94,3 +100,145 @@ def test_summarize_one_line_per_alert():
     assert line.startswith("[FIRING] warning/performance SubgroupF1Gap")
     assert "'group_value': 'AA'" in line
     assert line.endswith("airline AA is served much worse than average")
+
+
+# --- continuous training trigger ---------------------------------------------------
+
+
+def drift_payload(status: str = "firing", name: str = "FeatureDriftDetected") -> dict:
+    return {
+        "status": status,
+        "alerts": [
+            {"status": status, "labels": {"alertname": name}, "annotations": {}}
+        ],
+    }
+
+
+CONFIG = RetrainConfig(token="secret", repository="owner/repo", cooldown_seconds=3600)
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    """Replace the HTTP call to GitHub; collects the requests and answers 204."""
+    requests = []
+
+    def fake_send(request):
+        requests.append(request)
+        return 204
+
+    monkeypatch.setattr(alert_webhook, "_send_dispatch", fake_send)
+    return requests
+
+
+def test_retrain_alertnames_only_firing_and_listed():
+    payload = {
+        "alerts": [
+            {"status": "firing", "labels": {"alertname": "SubgroupF1Gap"}},
+            {"status": "firing", "labels": {"alertname": "SubgroupF1Gap"}},
+            {"status": "firing", "labels": {"alertname": "FeatureDriftDetected"}},
+            {"status": "resolved", "labels": {"alertname": "ModelF1DropVsReference"}},
+            {"status": "firing", "labels": {"alertname": "ServingApiDown"}},
+        ]
+    }
+    assert retrain_alertnames(payload, CONFIG.alerts) == [
+        "FeatureDriftDetected",
+        "SubgroupF1Gap",
+    ]
+
+
+def test_dispatch_sends_event_and_records_time(tmp_path, sent):
+    assert maybe_dispatch_retrain(tmp_path, drift_payload(), CONFIG, now=1000.0)
+
+    (request,) = sent
+    assert request.full_url == "https://api.github.com/repos/owner/repo/dispatches"
+    assert request.get_header("Authorization") == "Bearer secret"
+    body = json.loads(request.data)
+    assert body["event_type"] == "retrain"
+    assert body["client_payload"]["alertnames"] == ["FeatureDriftDetected"]
+    assert float((tmp_path / "last_retrain_dispatch").read_text()) == 1000.0
+
+
+def test_no_dispatch_without_config_or_matching_alert(tmp_path, sent):
+    assert not maybe_dispatch_retrain(tmp_path, drift_payload(), None)
+    assert not maybe_dispatch_retrain(tmp_path, drift_payload("resolved"), CONFIG)
+    assert not maybe_dispatch_retrain(
+        tmp_path, drift_payload(name="ServingApiDown"), CONFIG
+    )
+    assert sent == []
+
+
+def test_cooldown_blocks_a_second_dispatch(tmp_path, sent):
+    assert maybe_dispatch_retrain(tmp_path, drift_payload(), CONFIG, now=1000.0)
+    assert not maybe_dispatch_retrain(
+        tmp_path, drift_payload(), CONFIG, now=1000.0 + 3599
+    )
+    assert maybe_dispatch_retrain(tmp_path, drift_payload(), CONFIG, now=1000.0 + 3600)
+    assert len(sent) == 2
+
+
+def test_github_error_is_not_recorded_and_not_raised(tmp_path, monkeypatch):
+    def failing(request):
+        raise urllib.error.URLError("unreachable")
+
+    monkeypatch.setattr(alert_webhook, "_send_dispatch", failing)
+    assert not maybe_dispatch_retrain(tmp_path, drift_payload(), CONFIG, now=1000.0)
+    assert not (tmp_path / "last_retrain_dispatch").exists()
+
+
+def test_unexpected_status_is_not_recorded(tmp_path, monkeypatch):
+    monkeypatch.setattr(alert_webhook, "_send_dispatch", lambda request: 500)
+    assert not maybe_dispatch_retrain(tmp_path, drift_payload(), CONFIG, now=1000.0)
+    assert not (tmp_path / "last_retrain_dispatch").exists()
+
+
+def test_from_env(monkeypatch):
+    for name in ("GITHUB_DISPATCH_TOKEN", "GITHUB_REPOSITORY", "RETRAIN_ALERTS"):
+        monkeypatch.delenv(name, raising=False)
+    assert RetrainConfig.from_env() is None
+
+    monkeypatch.setenv("GITHUB_DISPATCH_TOKEN", "t")
+    assert RetrainConfig.from_env() is None  # repository still missing
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("RETRAIN_ALERTS", "A, B")
+    monkeypatch.setenv("RETRAIN_COOLDOWN_SECONDS", "60")
+    config = RetrainConfig.from_env()
+    assert config.alerts == {"A", "B"}
+    assert config.cooldown_seconds == 60
+
+
+def test_server_dispatches_after_replying(tmp_path, monkeypatch):
+    called = threading.Event()
+
+    def fake_send(request):
+        called.set()
+        return 204
+
+    monkeypatch.setattr(alert_webhook, "_send_dispatch", fake_send)
+    srv = make_server(tmp_path, "127.0.0.1", 0, CONFIG)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert post(srv, "/alerts", json.dumps(drift_payload()).encode()) == 200
+        assert called.wait(timeout=5)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_server_still_acknowledges_when_github_is_down(tmp_path, monkeypatch):
+    attempted = threading.Event()
+
+    def failing(request):
+        attempted.set()
+        raise urllib.error.URLError("down")
+
+    monkeypatch.setattr(alert_webhook, "_send_dispatch", failing)
+    srv = make_server(tmp_path, "127.0.0.1", 0, CONFIG)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert post(srv, "/alerts", json.dumps(drift_payload()).encode()) == 200
+        assert attempted.wait(timeout=5)
+        assert (tmp_path / "alerts.jsonl").exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()

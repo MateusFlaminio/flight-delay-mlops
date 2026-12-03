@@ -7,6 +7,13 @@ appended to ALERT_LOG_DIR/alerts.jsonl with the time it was received. A failed
 log write is logged and never turns into a non-2xx reply, so Alertmanager does
 not retry forever because of a full disk.
 
+Continuous training: when GITHUB_DISPATCH_TOKEN and GITHUB_REPOSITORY are set, a
+firing alert from RETRAIN_ALERTS (drift / performance degradation) also sends a
+`repository_dispatch` event of type `retrain`, which starts workflow
+5_continuous_training.yml. At most one event is sent per RETRAIN_COOLDOWN_SECONDS,
+so a burst of alerts cannot start a burst of retrainings. The dispatch runs after the
+reply and never affects it.
+
 Usage:
     python -m src.monitoring.alert_webhook [--log-dir data/alerts] [--port 9102]
 """
@@ -18,6 +25,10 @@ import json
 import logging
 import os
 import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,7 +42,49 @@ ALERT_PATH = "/alerts"
 ALERT_LOG_FILE = "alerts.jsonl"
 MAX_BODY_BYTES = 1_000_000
 
+DEFAULT_RETRAIN_ALERTS = (
+    "FeatureDriftDetected",
+    "ModelF1DropVsReference",
+    "SubgroupF1Gap",
+)
+DEFAULT_COOLDOWN_SECONDS = 6 * 3600
+DEFAULT_GITHUB_API_URL = "https://api.github.com"
+RETRAIN_EVENT_TYPE = "retrain"
+LAST_DISPATCH_FILE = "last_retrain_dispatch"
+DISPATCH_TIMEOUT_SECONDS = 10
+
 _write_lock = threading.Lock()
+_dispatch_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class RetrainConfig:
+    """How to start a retraining on GitHub from an alert."""
+
+    token: str
+    repository: str  # owner/repo
+    api_url: str = DEFAULT_GITHUB_API_URL
+    alerts: frozenset[str] = frozenset(DEFAULT_RETRAIN_ALERTS)
+    cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS
+
+    @classmethod
+    def from_env(cls) -> RetrainConfig | None:
+        """None (retraining trigger disabled) unless the token and repository are set."""
+        token = os.getenv("GITHUB_DISPATCH_TOKEN", "").strip()
+        repository = os.getenv("GITHUB_REPOSITORY", "").strip()
+        if not token or not repository:
+            return None
+        names = os.getenv("RETRAIN_ALERTS", "")
+        alerts = {n.strip() for n in names.split(",") if n.strip()}
+        return cls(
+            token=token,
+            repository=repository,
+            api_url=os.getenv("GITHUB_API_URL") or DEFAULT_GITHUB_API_URL,
+            alerts=frozenset(alerts or DEFAULT_RETRAIN_ALERTS),
+            cooldown_seconds=int(
+                os.getenv("RETRAIN_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS)
+            ),
+        )
 
 
 def summarize(payload: dict) -> list[str]:
@@ -56,6 +109,92 @@ def summarize(payload: dict) -> list[str]:
     return lines
 
 
+def retrain_alertnames(payload: dict, alerts: frozenset[str]) -> list[str]:
+    """Sorted, unique names of the firing alerts in `payload` that call for a retraining."""
+    names = set()
+    for alert in payload.get("alerts") or []:
+        if not isinstance(alert, dict):
+            continue
+        status = alert.get("status", payload.get("status"))
+        name = (alert.get("labels") or {}).get("alertname")
+        if status == "firing" and name in alerts:
+            names.add(name)
+    return sorted(names)
+
+
+def _send_dispatch(request: urllib.request.Request) -> int:
+    with urllib.request.urlopen(request, timeout=DISPATCH_TIMEOUT_SECONDS) as response:
+        return response.status
+
+
+def maybe_dispatch_retrain(
+    log_dir: Path,
+    payload: dict,
+    config: RetrainConfig | None,
+    now: float | None = None,
+) -> bool:
+    """Start the retraining workflow if the payload calls for it. Never raises.
+
+    Returns True only when GitHub accepted a new dispatch event.
+    """
+    if config is None:
+        return False
+    names = retrain_alertnames(payload, config.alerts)
+    if not names:
+        return False
+
+    now = time.time() if now is None else now
+    marker = log_dir / LAST_DISPATCH_FILE
+    # One at a time, so two alert notifications cannot both pass the cooldown check
+    with _dispatch_lock:
+        try:
+            last = float(marker.read_text().strip())
+        except OSError, ValueError:
+            last = None
+        if last is not None and now - last < config.cooldown_seconds:
+            logger.info(
+                "Retraining for %s skipped: last one was requested %.0f s ago",
+                names,
+                now - last,
+            )
+            return False
+
+        body = {
+            "event_type": RETRAIN_EVENT_TYPE,
+            "client_payload": {
+                "alertnames": names,
+                "received_at": datetime.fromtimestamp(now, UTC).isoformat(),
+            },
+        }
+        request = urllib.request.Request(
+            f"{config.api_url.rstrip('/')}/repos/{config.repository}/dispatches",
+            data=json.dumps(body).encode(),
+            headers={
+                "Authorization": f"Bearer {config.token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            method="POST",
+        )
+        try:
+            status = _send_dispatch(request)
+        except (urllib.error.URLError, OSError) as exc:
+            logger.error("Could not start the retraining for %s: %s", names, exc)
+            return False
+        if not 200 <= status < 300:
+            logger.error("GitHub answered %s to the retraining dispatch", status)
+            return False
+
+        logger.warning("Retraining requested on GitHub for %s", names)
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            marker.write_text(str(now))
+        except OSError as exc:
+            logger.error("Could not record the retraining time in %s: %s", marker, exc)
+        return True
+
+
 def append_payload(log_dir: Path, payload: dict) -> bool:
     """Append the payload to alerts.jsonl; return False (never raise) on failure."""
     record = {"received_at": datetime.now(UTC).isoformat(), **payload}
@@ -69,7 +208,9 @@ def append_payload(log_dir: Path, payload: dict) -> bool:
     return True
 
 
-def make_handler(log_dir: Path) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    log_dir: Path, retrain: RetrainConfig | None = None
+) -> type[BaseHTTPRequestHandler]:
     class AlertHandler(BaseHTTPRequestHandler):
         def _reply(self, status: HTTPStatus, body: str = "") -> None:
             data = body.encode()
@@ -111,6 +252,13 @@ def make_handler(log_dir: Path) -> type[BaseHTTPRequestHandler]:
                 logger.warning("ALERT %s", line)
             append_payload(log_dir, payload)
             self._reply(HTTPStatus.OK, "ok")
+            if retrain is not None:
+                # After the reply and off this thread: GitHub being slow must not hold up Alertmanager
+                threading.Thread(
+                    target=maybe_dispatch_retrain,
+                    args=(log_dir, payload, retrain),
+                    daemon=True,
+                ).start()
 
         def log_message(self, format: str, *args) -> None:
             logger.debug("%s - %s", self.address_string(), format % args)
@@ -118,8 +266,13 @@ def make_handler(log_dir: Path) -> type[BaseHTTPRequestHandler]:
     return AlertHandler
 
 
-def make_server(log_dir: str | Path, host: str, port: int) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), make_handler(Path(log_dir)))
+def make_server(
+    log_dir: str | Path,
+    host: str,
+    port: int,
+    retrain: RetrainConfig | None = None,
+) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), make_handler(Path(log_dir), retrain))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -139,8 +292,19 @@ def main(argv: list[str] | None = None) -> None:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
 
-    server = make_server(args.log_dir, args.host, args.port)
+    retrain = RetrainConfig.from_env()
+    server = make_server(args.log_dir, args.host, args.port, retrain)
     logger.info("Receiving alerts on :%d%s -> %s", args.port, ALERT_PATH, args.log_dir)
+    if retrain:
+        logger.info(
+            "Retraining trigger on for %s (cooldown %d s)",
+            sorted(retrain.alerts),
+            retrain.cooldown_seconds,
+        )
+    else:
+        logger.info(
+            "Retraining trigger off (GITHUB_DISPATCH_TOKEN/GITHUB_REPOSITORY unset)"
+        )
     server.serve_forever()
 
 

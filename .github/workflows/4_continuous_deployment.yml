@@ -61,6 +61,9 @@ jobs:
           docker compose -f infrastructure/vm2_production/docker-compose.yml pull serving-api monitoring-jobs monitoring-exporter alert-webhook-logger
           echo "Starting production serving-api and monitoring containers on VM2..."
           docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --remove-orphans serving-api monitoring-jobs monitoring-exporter alert-webhook-logger alertmanager prometheus grafana
+          # The API loads @production only at startup. When the model changed but the image did not
+          # (continuous training), `up -d` leaves the old container running, so recreate it
+          docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --force-recreate --no-deps serving-api
           # Bind-mounted rule/routing/provisioning files don't recreate the containers; restart to
           # load changes (Grafana reads provisioned datasources, e.g. Alertmanager, only at startup)
           docker compose -f infrastructure/vm2_production/docker-compose.yml restart prometheus alertmanager grafana

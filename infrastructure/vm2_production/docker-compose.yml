@@ -94,6 +94,11 @@ services:
     environment:
       - ALERT_LOG_DIR=/data/alerts
       - ALERT_WEBHOOK_PORT=9102
+      # Continuous training: firing drift/degradation alerts start workflow 5 through
+      # GitHub's repository_dispatch. Disabled while the token or repository is empty.
+      - GITHUB_DISPATCH_TOKEN=${GITHUB_DISPATCH_TOKEN:-}
+      - GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-}
+      - RETRAIN_COOLDOWN_SECONDS=${RETRAIN_COOLDOWN_SECONDS:-21600}
     volumes:
       - alerts_log:/data/alerts
     command: ["python", "-m", "src.monitoring.alert_webhook"]

@@ -176,6 +176,35 @@ commit (`head_sha`) the earlier one built.
 Concurrency groups (`vm1-staging`, `vm2-production`) prevent overlapping runs on
 the same VM. `dev` exercises stages 1–3 without touching production.
 
+### Continuous training (workflow 5)
+
+`5_continuous_training.yml` retrains the model and replaces production only if the new
+model is better. It runs on VM1, in the `training` image, and starts in two ways:
+
+- by hand (`workflow_dispatch`, with a `reason` input);
+- from an alert: `src/monitoring/alert_webhook.py` on VM2 sends a `repository_dispatch` event
+  of type `retrain` when `FeatureDriftDetected`, `ModelF1DropVsReference` or `SubgroupF1Gap`
+  fires. It needs `GITHUB_DISPATCH_TOKEN` (fine-grained token with Contents: read and write)
+  and `GITHUB_REPOSITORY` in VM2's `.env`; both empty means the trigger is off. At most one
+  event is sent per `RETRAIN_COOLDOWN_SECONDS` (default 6 h; the time of the last one is kept in
+  `alerts_log/last_retrain_dispatch`), because the drift and F1 gauges stay set until the next
+  round and Alertmanager repeats warnings every 12 h. `RETRAIN_ALERTS` changes the alert list.
+
+Steps: train with `--stage` on all the data (the absolute quality gate in `train.py` still
+applies) → compare `@staging` with `@production` → if the new model wins and the ref is `main`,
+move `@production` (`registry --from-alias staging`) and dispatch workflow 4. Workflow 4 recreates
+`serving-api`, because the API loads `@production` only at startup. When the model does not win,
+`@production` is not touched and the new version just stays `@staging`.
+
+The comparison is `python -m src.models.compare --challenger-alias staging --champion-alias production`.
+Exit code 0 = the new model wins (also when there is no `@production` yet), 1 = keep the current
+one, anything else = error. The last line it prints goes into the job summary. The workflow
+fails with an explicit message while `src/models/compare.py` does not exist.
+
+Known limitation: training still reads only `flights_clean.parquet` with a fixed seed, so a retraining
+without new data gives the same model and the comparison keeps the champion. Retraining on the live
+ground truth needs `data/joined/` to be pushed to the DVC remote and used by `train.py`.
+
 ## 7. Delayed labels and data ingestion (VM2 → VM1)
 
 Detailed in [`dvc_live.md`](dvc_live.md).

@@ -169,12 +169,14 @@ Invalid payloads return 422. Request log format: [`docs/api_reference.md`](docs/
 | `2_continuous_delivery.yml` | after 1 succeeds | `[self-hosted, VM1]` | Train in the training container, register, set `@staging`, smoke-test serving, push `serving:staging` |
 | `3_continuous_staging.yml` | after 2 succeeds | `[self-hosted, VM1]` | Re-test serving with the staging model; **on `main` only** promote `@staging` → `@production` |
 | `4_continuous_deployment.yml` | after 3 succeeds on `main` | `[self-hosted, VM2]` | Tag `serving:production`, redeploy `serving-api` and the monitoring stack on VM2, health + inference checks |
+| `5_continuous_training.yml` | manual, or a drift / degradation alert (`repository_dispatch`) | `[self-hosted, VM1]` | Retrain in the training container, compare `@staging` with `@production`, promote only if it wins (`main` only), then dispatch workflow 4 |
 
 Pushes to `dev` are fully tested but never change production. Required repository
 configuration:
 
 - **Variables:** `REGISTRY`, `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_NAME`, `MLFLOW_MODEL_NAME`, `GF_SECURITY_ADMIN_USER`
 - **Secrets:** `DVC_ACCESS_KEY_ID`, `DVC_SECRET_ACCESS_KEY`, `GF_SECURITY_ADMIN_PASSWORD`
+- **VM2 `.env` (optional, alert-triggered retraining):** `GITHUB_DISPATCH_TOKEN`, `GITHUB_REPOSITORY`, `RETRAIN_COOLDOWN_SECONDS` (see `docs/architecture.md` §6)
 
 ---
 
