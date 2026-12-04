@@ -18,7 +18,7 @@ services:
       - INFERENCE_LOG_DIR=/app/data/inference
     volumes:
       - request_logs:/data/request_logs
-      - ../../data/inference:/app/data/inference
+      - ../../serving/data/inference:/app/data/inference
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s

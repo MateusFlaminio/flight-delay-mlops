@@ -1,17 +1,9 @@
 """Join logged predictions with ground-truth labels and outcomes on request_id.
 
-Only live requests that have BOTH a prediction record and a label record go to
-data/joined/ (tracked by DVC). Sandbox requests (mode == "sandbox") are written
-to data/sandbox/ (git-ignored) so end-to-end joins can be verified without
-polluting live training data. Unmatched records wait in data/pending/ (local to
-VM1, not tracked by DVC) until their counterpart arrives in a later batch.
+All matched live and sandbox requests go to data/joined/ (tracked by DVC).
+The mode column is preserved to distinguish traffic types.
 
-Each joined row preserves the batch list columns: ``instances`` and
-``predictions`` (from /classify) plus ``labels`` and ``outcomes`` (from
-/labels), all aligned by position. Explode them when building training data.
-
-Safe to re-run: requests already written to data/joined/ or data/sandbox/ are
-never written twice.
+Unmatched records wait in data/pending/ until their counterpart arrives.
 """
 
 import glob
@@ -155,17 +147,12 @@ def main() -> None:
         mismatch = merged.apply(_has_length_mismatch, axis=1)
         valid, bad = merged[~mismatch], merged[mismatch]
 
-    if valid.empty:
-        joined_live, joined_sandbox = valid, valid
-    else:
-        is_live = valid["mode"] == "live"
-        joined_live = valid[is_live]
-        joined_sandbox = valid[~is_live]
+    joined_live = valid
+    joined_sandbox = valid.iloc[0:0]
 
     # 1) Write joined live/sandbox batches, 2) update pending, 3) delete staging files.
     stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
     write_batch(joined_live, JOINED_DIR, "joined", stamp)
-    write_batch(joined_sandbox, SANDBOX_DIR, "sandbox", stamp)
     if not bad.empty:
         write_batch(bad, PENDING_DIR, "mismatched", stamp)
         print(
