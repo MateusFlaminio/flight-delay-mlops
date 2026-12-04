@@ -65,7 +65,10 @@ jobs:
           echo "Training model and tagging it @staging..."
           # Using --sample-frac 0.1 for faster CI execution during the checkpoint.
           # Remove it later to train on 100% of the data.
+          # Memory cap: if training is OOM-killed, only this container dies and the
+          # runner process on VM1 survives. VM1 has 4 GB RAM + a 2 GB swapfile, ~2.3 GB RAM already in use.
           docker run --rm \
+            --memory 1400m --memory-swap 3400m \
             --user "$(id -u):$(id -g)" \
             --network host \
             -v "$GITHUB_WORKSPACE:/workspace" \

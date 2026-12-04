@@ -21,7 +21,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import mlflow
+import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import yaml
 from dotenv import load_dotenv
 from mlflow.models import infer_signature
@@ -134,9 +137,24 @@ def check_quality_gate(metrics, gate=QUALITY_GATE):
 
 def load_data(path=DATA_PATH, sample_frac=None):
     """Load the clean flights, keeping only the API columns and the label (as a name)."""
-    flights = pd.read_parquet(path, columns=[*INPUT_COLUMNS, TARGET_COLUMN])
-    if sample_frac:
-        flights = flights.sample(frac=sample_frac, random_state=42)
+    # Sample one parquet row group at a time, so the full ~13M rows are never in
+    # memory at once (the CI VM has 4 GB of RAM in total).
+    columns = [*INPUT_COLUMNS, TARGET_COLUMN]
+    parquet_file = pq.ParquetFile(path)
+    if not sample_frac:
+        flights = parquet_file.read(columns=columns).to_pandas()
+    else:
+        rng = np.random.default_rng(42)
+        parts = []
+        for i in range(parquet_file.num_row_groups):
+            group = parquet_file.read_row_group(i, columns=columns)
+            n_keep = round(group.num_rows * sample_frac)
+            # sorted -> keeps the chronological order of the file
+            keep = np.sort(rng.choice(group.num_rows, size=n_keep, replace=False))
+            parts.append(group.take(keep))
+            del group
+        flights = pa.concat_tables(parts).to_pandas()
+        del parts
     flights[TARGET_COLUMN] = flights[TARGET_COLUMN].map(CLASS_NAMES)
     return flights
 
