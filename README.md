@@ -181,3 +181,134 @@ docker compose up -d
 The continuous deployment workflow provides these values directly through the
 `GF_SECURITY_ADMIN_USER` repository variable and
 `GF_SECURITY_ADMIN_PASSWORD` repository secret.
+
+
+### VM1–VM2: Inference Data Collection and Transfer
+
+The inference data pipeline transfers predictions and ground-truth labels from VM2 to VM1, joins them using `request_id`, and stores the resulting dataset in DVC.
+
+**1. Configure SSH access from VM1 to VM2**
+
+On VM1, generate an SSH key:
+
+```bash
+ssh-keygen -t ed25519
+```
+
+Copy the public key to VM2:
+
+```bash
+ssh-copy-id admin@<VM2_IP>
+```
+
+Test the connection:
+
+```bash
+ssh admin@<VM2_IP> hostname
+```
+
+**2. Configure inference log rotation on VM2**
+
+The API stores incoming requests in:
+
+- `serving/data/inference/active.jsonl`
+- `serving/data/inference/active_labels.jsonl`
+
+Rotate these files into the `ready/` directory:
+
+```bash
+bash ~/rotate_inference.sh
+```
+
+The rotation script generates timestamped prediction and label files.
+
+Configure automatic rotation using cron:
+
+```bash
+crontab -e
+```
+
+Add:
+
+```cron
+0 0 * * * /bin/bash /home/admin/rotate_inference.sh >> /home/admin/rotate_inference.log 2>&1
+```
+
+**3. Configure automatic transfer on VM1**
+
+VM1 retrieves completed batches from VM2 using `rsync`.
+
+The transfer command is:
+
+```bash
+rsync -az --remove-source-files admin@<VM2_IP>:/home/admin/flight-delay-mlops/serving/data/inference/ready/ /home/admin/flight-delay-mlops/staging/
+```
+
+The VM1 cron configuration should schedule:
+- Data transfer every 30 minutes.
+- Data ingestion every 30 minutes, offset by 5 minutes.
+
+Edit the schedule:
+
+```bash
+crontab -e
+```
+
+Example:
+
+```cron
+*/30 * * * * rsync -az --remove-source-files admin@<VM2_IP>:/home/admin/flight-delay-mlops/serving/data/inference/ready/ /home/admin/flight-delay-mlops/staging/ >> /home/admin/flight-delay-mlops/logs/transfer.log 2>&1
+
+5,35 * * * * cd /home/admin/flight-delay-mlops && docker compose -f infrastructure/vm1_tracking/docker-compose.yml run --rm --entrypoint sh dvc-worker -c "sh infrastructure/vm1_tracking/scripts/ingest.sh" >> /home/admin/flight-delay-mlops/logs/ingest.log 2>&1
+```
+
+Check the installed schedule:
+
+```bash
+crontab -l
+sudo systemctl status cron
+```
+
+**4. Data joining and DVC tracking**
+
+VM1 executes `infrastructure/vm1_tracking/scripts/ingest.sh`, which runs `join_and_stage.py`.
+
+The script:
+- Matches predictions and labels using `request_id`.
+- Checks consistency between predictions, instances, labels, and outcomes.
+- Stores both `live` and `sandbox` matched records in `data/joined/`, preserving the `mode` column.
+- Keeps unmatched records in `data/pending/`.
+- Tracks `data/joined/` using DVC and pushes it to the configured remote.
+- Commits updated DVC metadata to Git.
+
+**5. Manual end-to-end test**
+
+On VM2, rotate the inference logs:
+
+```bash
+bash ~/rotate_inference.sh
+```
+
+On VM1, transfer the files:
+
+```bash
+rsync -avz admin@<VM2_IP>:/home/admin/flight-delay-mlops/serving/data/inference/ready/ ~/flight-delay-mlops/staging/
+```
+
+Run ingestion:
+
+```bash
+cd ~/flight-delay-mlops
+
+docker compose -f infrastructure/vm1_tracking/docker-compose.yml run --rm --entrypoint sh dvc-worker -c "sh infrastructure/vm1_tracking/scripts/ingest.sh"
+```
+
+Verify the joined dataset:
+
+```bash
+ls -lh data/joined/
+```
+
+The ingestion output reports the number of live, sandbox, mismatched, and pending records.
+
+**Important:** Prediction and label requests must use the same `request_id`. Ensure VM1 has SSH access to VM2 and valid DVC credentials before enabling automatic transfer.
