@@ -33,14 +33,32 @@ from sklearn.metrics import (
     f1_score,
     precision_recall_fscore_support,
 )
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import FeatureUnion, Pipeline
 
+from src.data.live_data import (
+    LIVE_DIR,
+    SOURCE_COLUMN,
+    combine_flights,
+    live_data_version,
+    live_files,
+    load_live_flights,
+)
 from src.data.preprocess import MODERATE, ON_TIME, SEVERE, TARGET_COLUMN
 from src.data.split import holdout_split, month_index, month_label
 from src.features.build_features import FlightFeatures
+from src.features.delay_history import DelayHistoryFeatures, load_history_params
 from src.models.registry import model_env_name, promote_to_production, set_staging
 
 DATA_PATH = ROOT / "data/processed/flights_clean.parquet"
+PARAMS_PATH = ROOT / "params.yaml"
+
+# Default values of params.yaml -> training
+TRAINING_DEFAULTS = {
+    # Newest months held out for the test metrics and the quality gate. Several
+    # months: a steadier score than one month (December alone is the hardest
+    # month of the year and swings with the weather).
+    "test_months": 3,
+}
 DEFAULT_EXPERIMENT_NAME = "flight-delay-baseline"
 
 # preprocess.py stores the label as a number; the API has to answer with these
@@ -83,11 +101,39 @@ PARAMS = {
 }
 
 
-def build_pipeline(params=PARAMS):
-    """FlightFeatures turns raw flights into numbers, then gradient boosting classifies them."""
+def load_training_params(path=PARAMS_PATH):
+    """params.yaml -> the `training` section, with the defaults as a fallback."""
+    path = Path(path)
+    data = yaml.safe_load(path.read_text()) if path.exists() else {}
+    section = (data or {}).get("training") or {}
+    unknown = sorted(set(section) - set(TRAINING_DEFAULTS))
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) in {path.name} -> training: {unknown}. "
+            f"Valid keys: {sorted(TRAINING_DEFAULTS)}"
+        )
+    return {**TRAINING_DEFAULTS, **section}
+
+
+def build_pipeline(params=PARAMS, history_params=None):
+    """
+    Raw flights -> numbers -> gradient boosting.
+    FlightFeatures: time, calendar, distance, airport traffic, category codes.
+    DelayHistoryFeatures: how often this airline / airport / route / flight was
+    late in past months, weighted by recency (needs the labels, so the Pipeline
+    passes y to it in fit).
+    """
+    history_params = history_params or load_history_params(PARAMS_PATH)
+    features = FeatureUnion(
+        [
+            ("flight", FlightFeatures()),
+            ("history", DelayHistoryFeatures(**history_params)),
+        ],
+        verbose_feature_names_out=False,
+    ).set_output(transform="pandas")
     return Pipeline(
         [
-            ("features", FlightFeatures()),
+            ("features", features),
             ("model", HistGradientBoostingClassifier(**params)),
         ]
     )
@@ -132,9 +178,18 @@ def check_quality_gate(metrics, gate=QUALITY_GATE):
     return probs
 
 
-def load_data(path=DATA_PATH, sample_frac=None):
-    """Load the clean flights, keeping only the API columns and the label (as a name)."""
+def load_data(path=DATA_PATH, sample_frac=None, live_dir=LIVE_DIR):
+    """
+    The clean 2022-23 flights + live flights whose labels were released
+    (data/joined, never sandbox), keeping only the API columns, the label (as a
+    name) and SOURCE ("bts" / "live").
+    """
     flights = pd.read_parquet(path, columns=[*INPUT_COLUMNS, TARGET_COLUMN])
+    if live_dir is not None:
+        live = load_live_flights(INPUT_COLUMNS, files=live_files(live_dir))
+        flights = combine_flights(flights, live)
+    else:
+        flights = combine_flights(flights, None)
     if sample_frac:
         flights = flights.sample(frac=sample_frac, random_state=42)
     flights[TARGET_COLUMN] = flights[TARGET_COLUMN].map(CLASS_NAMES)
@@ -167,22 +222,39 @@ def train(
     stage=False,
     params=PARAMS,
     gate=QUALITY_GATE,
+    live_dir=LIVE_DIR,
+    refit_all=True,
+    test_months=None,
 ):
-    """Train, test on the most recent month, log it all, and return the new model version."""
+    """
+    Train, test on the most recent month, log it all, and return the new model version.
+    live_dir: released live labels (data/joined) added to the training data;
+    None = 2022-23 data only. Sandbox data is never used.
+    refit_all: after the test month passes the quality gate, train the same
+    pipeline again on ALL months (test month included) and register that one.
+    The logged test metrics stay those of the model that never saw the test
+    month; the deployed model gets the newest month as data and as delay history.
+    test_months: newest months held out for the test metrics and the gate
+    (None = params.yaml -> training -> test_months).
+    """
     model_name = model_name or model_env_name()
     mlflow.set_experiment(experiment_name)
 
-    # The last month is kept aside for testing and everything before it is used
-    # for training. Never shuffled: the API will always predict future flights.
-    flights = load_data(data_path, sample_frac)
-    train_set, test_set = holdout_split(flights, test_months=1)
+    # The newest months are kept aside for testing and everything before them is
+    # used for training. Never shuffled: the API will always predict future flights.
+    if test_months is None:
+        test_months = int(load_training_params()["test_months"])
+    flights = load_data(data_path, sample_frac, live_dir)
+    used_live_files = live_files(live_dir) if live_dir is not None else []
+    train_set, test_set = holdout_split(flights, test_months=test_months)
     X_train, y_train = train_set[INPUT_COLUMNS], train_set[TARGET_COLUMN]
     X_test, y_test = test_set[INPUT_COLUMNS], test_set[TARGET_COLUMN]
     print(f"train: {len(X_train):,} rows | test: {len(X_test):,} rows")
 
+    history_params = load_history_params(PARAMS_PATH)
     with mlflow.start_run(run_name="baseline"):
         # Train
-        pipeline = build_pipeline(params)
+        pipeline = build_pipeline(params, history_params)
         pipeline.fit(X_train, y_train)
 
         # See how it does on the month it has never seen.
@@ -199,15 +271,22 @@ def train(
 
         # Keep a record of what we trained and how well it did
         mlflow.log_params(params)
+        mlflow.log_params({f"history_{k}": v for k, v in history_params.items()})
         mlflow.log_params(
             {
                 "n_train": len(X_train),
                 "n_test": len(X_test),
+                "n_test_months": test_months,
                 "sample_frac": sample_frac or 1.0,
                 "train_months": month_range(train_set),
                 "test_months": month_range(test_set),
+                # Which data the delay history and the model learned from
+                "n_train_bts": int((train_set[SOURCE_COLUMN] == "bts").sum()),
+                "n_train_live": int((train_set[SOURCE_COLUMN] == "live").sum()),
+                "n_live_files": len(used_live_files),
             }
         )
+        mlflow.set_tag("live_data_md5", live_data_version(used_live_files))
         # mlflow already logs git commit and mlflow.source.git.commit
         mlflow.set_tag("data_md5", data_version(data_path=data_path))
         mlflow.log_metrics(metrics)
@@ -220,6 +299,20 @@ def train(
         mlflow.set_tag("quality_gate", "passed" if not probs else "failed")
         if probs:
             raise QualityGateError(f"Model didn't pass the quality gate: {probs}")
+
+        # Deployed model: same pipeline and settings, trained on every month
+        final_set = flights if refit_all else train_set
+        mlflow.log_params(
+            {
+                "refit_all_data": refit_all,
+                "final_train_months": month_range(final_set),
+                "n_final_train": len(final_set),
+            }
+        )
+        if refit_all:
+            print(f"refit on all {len(final_set):,} rows ({month_range(final_set)})")
+            pipeline = build_pipeline(params, history_params)
+            pipeline.fit(final_set[INPUT_COLUMNS], final_set[TARGET_COLUMN])
 
         # Save the model in MLflow and register it as a new version
         model_info = mlflow.sklearn.log_model(
@@ -265,10 +358,27 @@ if __name__ == "__main__":
     parser.add_argument(
         "--stage", action="store_true", help="mark the new version as @staging"
     )
+    parser.add_argument(
+        "--live-data",
+        default=str(LIVE_DIR),
+        help="folder of released live labels to train on (default data/joined)",
+    )
+    parser.add_argument(
+        "--no-live-data", action="store_true", help="train on the 2022-23 data only"
+    )
+    parser.add_argument(
+        "--no-refit",
+        action="store_true",
+        # model can have better performance if it sees the gate's test month,
+        # but takes longer to train (trains twice)
+        help="register the model trained without the test month (faster)",
+    )
     args = parser.parse_args()
     train(
         experiment_name=os.getenv("MLFLOW_EXPERIMENT_NAME") or DEFAULT_EXPERIMENT_NAME,
         sample_frac=args.sample_frac,
         promote=args.promote,
         stage=args.stage,
+        live_dir=None if args.no_live_data else Path(args.live_data),
+        refit_all=not args.no_refit,
     )

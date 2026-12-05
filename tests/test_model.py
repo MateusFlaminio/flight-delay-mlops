@@ -72,6 +72,7 @@ def test_train_register_promote_and_load(data_path, local_mlflow):
         model_name="test_model",
         promote=True,
         params={"max_iter": 5},
+        test_months=1,
         gate=None,
     )
     assert current_production_version("test_model").version == int(version)
@@ -88,6 +89,7 @@ def test_stage_does_not_touch_production(data_path, local_mlflow):
         model_name="test_model",
         stage=True,
         params={"max_iter": 5},
+        test_months=1,
         gate=None,
     )
     client = mlflow.MlflowClient()
@@ -103,10 +105,15 @@ def test_set_staging_moves_alias(data_path, local_mlflow):
         model_name="m",
         stage=True,
         params={"max_iter": 5},
+        test_months=1,
         gate=None,
     )
     second = train(
-        data_path=data_path, model_name="m", params={"max_iter": 5}, gate=None
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
     )
 
     set_staging("m", second)
@@ -141,6 +148,7 @@ def test_failed_gate_registers_nothing(data_path, local_mlflow):
             model_name="test_model",
             promote=True,
             params={"max_iter": 5},
+            test_months=1,
             gate={"min_f1_macro": 1.01, "min_pred_share": 0.0},
         )
     client = mlflow.MlflowClient()
@@ -159,6 +167,7 @@ def test_api_serves_the_production_model_from_mlflow(
         model_name="test_model",
         promote=True,
         params={"max_iter": 5},
+        test_months=1,
         gate=None,
     )
     monkeypatch.setenv("MLFLOW_TRACKING_URI", mlflow.get_tracking_uri())
@@ -191,7 +200,11 @@ def test_api_serves_the_production_model_from_mlflow(
 
 def test_run_logs_data_provenance(data_path, local_mlflow):
     train(
-        data_path=data_path, model_name="test_model", params={"max_iter": 5}, gate=None
+        data_path=data_path,
+        model_name="test_model",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
     )
     client = mlflow.MlflowClient()
     run = client.search_runs(
@@ -201,3 +214,70 @@ def test_run_logs_data_provenance(data_path, local_mlflow):
     assert run.data.params["train_months"] == "2022-01..2022-02"
     assert run.data.params["test_months"] == "2022-03..2022-03"
     assert "data_md5" in run.data.tags
+
+
+def test_registered_model_is_refit_on_all_months(data_path, local_mlflow):
+    version = train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    assert run.data.params["refit_all_data"] == "True"
+    assert run.data.params["final_train_months"] == "2022-01..2022-03"
+    assert run.data.params["n_final_train"] == "90"
+    # Test metrics still come from the model that did not see the test month
+    assert run.data.params["n_test"] == "30"
+    model = mlflow.sklearn.load_model(f"models:/m/{version}")
+    history = model.named_steps["features"].named_transformers["history"]
+    assert history.last_month_ == 2022 * 12 + 2  # March 2022: the test month
+
+
+def test_no_refit_registers_the_tested_model(data_path, local_mlflow):
+    version = train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+        refit_all=False,
+    )
+    model = mlflow.sklearn.load_model(f"models:/m/{version}")
+    history = model.named_steps["features"].named_transformers["history"]
+    assert history.last_month_ == 2022 * 12 + 1  # February: test month left out
+
+
+def test_test_months_hold_out_the_newest_months(data_path, local_mlflow):
+    # 4 months, so 2 months are left for training (a single training month has
+    # no earlier delay history at all)
+    flights = pd.read_parquet(data_path)
+    april = flights.assign(FL_DATE=flights["FL_DATE"].str.replace("3/", "4/", n=1))
+    flights = flights[flights["FL_DATE"].str.startswith(("1/", "2/", "3/"))]
+    pd.concat([flights, april[april["FL_DATE"].str.startswith("4/")]]).to_parquet(
+        data_path
+    )
+    train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        gate=None,
+        test_months=2,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    assert run.data.params["train_months"] == "2022-01..2022-02"
+    assert run.data.params["test_months"] == "2022-03..2022-04"
+    assert run.data.params["n_test_months"] == "2"
+
+
+def test_load_training_params(tmp_path):
+    from src.models.train import TRAINING_DEFAULTS, load_training_params
+
+    assert load_training_params(tmp_path / "missing.yaml") == TRAINING_DEFAULTS
+    path = tmp_path / "params.yaml"
+    path.write_text("training:\n  test_months: 2\n")
+    assert load_training_params(path)["test_months"] == 2
+    path.write_text("training:\n  holdout: 2\n")
+    with pytest.raises(ValueError):
+        load_training_params(path)
