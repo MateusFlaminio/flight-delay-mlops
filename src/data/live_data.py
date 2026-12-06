@@ -20,6 +20,7 @@ import hashlib
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +38,7 @@ from src.data.preprocess import (
 LIVE_DIR = ROOT / "data/joined"
 SOURCE_COLUMN = "SOURCE"  # "bts" (2022-23 dataset) or "live" (released labels)
 LIVE_MODE = "live"
+SOURCES = ["bts", LIVE_MODE]
 
 CLASS_BY_LABEL = {
     "on_time": ON_TIME,
@@ -110,16 +112,44 @@ def load_live_flights(columns, directory=LIVE_DIR, files=None):
     return flights.reset_index(drop=True)
 
 
+def source_values(source, n):
+    """SOURCE column of n rows as a small category ("bts" / "live")."""
+    codes = np.full(n, SOURCES.index(source), dtype="int8")
+    return pd.Categorical.from_codes(codes, categories=SOURCES)
+
+
+def align_categories(bts, live):
+    """
+    Give live text columns the same category dtype as the (memory-lean) BTS
+    frame, adding any code BTS has never seen. Otherwise concatenating a
+    category column with a text column turns the whole column (13M rows) back
+    into Python strings.
+    """
+    live = live.copy()
+    for column in bts.columns:
+        dtype = bts[column].dtype
+        if not isinstance(dtype, pd.CategoricalDtype) or column == SOURCE_COLUMN:
+            continue
+        values = pd.Index(live[column].dropna().unique())
+        new = values.difference(dtype.categories)
+        if len(new):
+            bts[column] = bts[column].cat.add_categories(new)
+        live[column] = live[column].astype(bts[column].dtype)
+    return bts, live
+
+
 def combine_flights(bts, live):
     """
     2022-23 flights + live flights, each flight once. The BTS dataset wins over
-    live rows, and the first live copy wins over later ones.
+    live rows, and the first live copy wins over later ones. Category columns of
+    `bts` stay categories.
     """
-    bts = bts.assign(**{SOURCE_COLUMN: "bts"})
+    bts = bts.assign(**{SOURCE_COLUMN: source_values("bts", len(bts))})
     if live is None or live.empty:
         return bts.reset_index(drop=True)
     # Live dates are parsed; parse the BTS ones too so the column has one type
     bts["FL_DATE"] = parse_flight_dates(bts["FL_DATE"])
-    live = live[bts.columns]
+    live = live[bts.columns].assign(**{SOURCE_COLUMN: source_values("live", len(live))})
+    bts, live = align_categories(bts, live)
     combined = pd.concat([bts, live], ignore_index=True)
     return combined.drop_duplicates(DEDUP_COLUMNS, keep="first").reset_index(drop=True)

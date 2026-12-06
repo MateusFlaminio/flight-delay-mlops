@@ -86,7 +86,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 
 | Pri | Issue | Evidence | Suggested fix |
 | --- | ----- | -------- | ------------- |
-| P0 | Training in CD uses only 10 % of the data | `2_continuous_delivery.yml` passes `--sample-frac 0.1`, and its comment says to remove it after the checkpoint | Remove it, or make it a workflow input |
+| ~~P0~~ Done (6 Dec 2026) | Training in CD used only a random 10 % of the data | `2_continuous_delivery.yml` passed `--sample-frac 0.1` | Replaced by a memory budget in `params.yaml → training` (newest `max_train_rows` flights, live first, plus `history_rows` older flights for the delay history), with `--memory=3g` on the training container. Full data does not fit in VM1's 4 GB (≈11 GB); the measured F1 is the same. Workflow 5 (PR #28) still needs `--memory=3g` once both are merged |
 | P1 | VM2 inference data path mismatch | Compose mounts `../../data/inference`, but `vm2_setup.sh` defaults `DATA_DIR` to `serving/data/inference` and the `dvc_setup.sh` example uses the same wrong path | Align on `data/inference` (or a single absolute host path) |
 | P1 | Uncommitted VM2 compose change adds an external `mlflow_shared` network to Grafana | `infrastructure/vm2_production/docker-compose.yml` (working tree) | MLflow runs on VM1, another host, so this network probably isn't needed. `docker compose up` fails if the network doesn't exist. Confirm the intent before committing |
 | P1 | `/labels` has no authentication | `serving/app.py` `receive_labels` | Add an API key header check (env var). Bad labels end up in versioned and training data |

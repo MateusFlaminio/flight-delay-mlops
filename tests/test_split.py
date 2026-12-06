@@ -8,7 +8,13 @@ from sklearn.model_selection import GridSearchCV, cross_val_score
 from sklearn.pipeline import Pipeline
 
 from src.data.preprocess import TARGET_COLUMN
-from src.data.split import MonthlySplit, describe, holdout_split, month_index
+from src.data.split import (
+    MonthlySplit,
+    describe,
+    holdout_split,
+    month_index,
+    recent_holdout_split,
+)
 from src.features.build_features import FlightFeatures
 
 
@@ -88,6 +94,42 @@ def test_holdout_split_keeps_row_order(flights):
 def test_holdout_split_rejects_bad_sizes(flights, test_months):
     with pytest.raises(ValueError, match="test_months"):
         holdout_split(flights, test_months=test_months)
+
+
+# --- recent_holdout_split ---------------------------------------------------
+
+
+def test_recent_holdout_split_without_minimum_is_holdout_split(flights):
+    train, test, n_months = recent_holdout_split(flights, test_months=2)
+    expected_train, expected_test = holdout_split(flights, test_months=2)
+    assert n_months == 2
+    assert list(test.index) == list(expected_test.index)
+    assert list(train.index) == list(expected_train.index)
+
+
+def test_recent_holdout_split_grows_until_the_minimum(flights):
+    # 2 flights per month: 5 flights need 3 months
+    train, test, n_months = recent_holdout_split(
+        flights, test_months=1, min_test_rows=5
+    )
+    assert n_months == 3
+    assert months_of(test) == [4, 5, 6]
+    assert months_of(train) == [1, 2, 3]
+
+
+def test_recent_holdout_split_keeps_training_months(flights):
+    # The minimum can't be reached: stop with min_train_months months left
+    train, _, n_months = recent_holdout_split(
+        flights, test_months=1, min_test_rows=1_000, min_train_months=2
+    )
+    assert months_of(train) == [1, 2]
+    assert n_months == 4
+
+
+@pytest.mark.parametrize("test_months", [0, 6])
+def test_recent_holdout_split_rejects_bad_sizes(flights, test_months):
+    with pytest.raises(ValueError, match="test_months"):
+        recent_holdout_split(flights, test_months=test_months)
 
 
 # --- MonthlySplit -----------------------------------------------------------

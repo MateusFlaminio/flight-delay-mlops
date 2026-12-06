@@ -114,19 +114,43 @@ CSV report (`date_time_problems.csv`) if any are malformed.
 
 `src/models/train.py`:
 
-1. Load `flights_clean.parquet` (the 10 input columns + label as class name).
-2. `holdout_split(test_months=1)`: the last calendar month is the test set; nothing is shuffled.
-   `MonthlySplit` (expanding-window CV by month) is available in `src/data/split.py`.
-3. Pipeline: `FlightFeatures` → `HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, class_weight="balanced")`.
-4. Evaluate on the test month: macro-F1 (main metric), accuracy, per-class precision /
-   recall / F1, and predicted-class shares.
+1. **Load the data.** Load `flights_clean.parquet` (the 10 input columns + label as class
+   name) memory-lean: one column at a time, text as categories, small number types (13.3M
+   rows ≈ 0.35 GB). Add the released live flights from `data/joined/`
+   (`src/data/live_data.py`; never sandbox; a flight in both sources keeps the BTS copy).
+2. **Split.** `recent_holdout_split`: the newest `test_months` (3) calendar months are the
+   test set, grown back month by month until they hold `min_test_rows` (100k) flights, so a
+   few live labels never make up the whole gate. Nothing is shuffled. `MonthlySplit`
+   (expanding-window CV by month) is available in `src/data/split.py`.
+3. **Choose the rows** (`select_training_rows`; the budgets are in `params.yaml → training`).
+   - The classifier learns from the **newest `max_train_rows` (1M) flights**: live flights
+     first (newest first), then the newest BTS flights. A retrain after drift therefore
+     learns what the API sees now.
+   - The feature steps also see a **uniform sample of `history_rows` (1M) older flights**,
+     so the delay history covers earlier months and last year's same month.
+   - **Why:** VM1 has 4 GB of RAM. The classifier holds a float64 copy of all 47 features
+     (≈1 GB per 1M rows); the full 11.5M training rows would need about 11 GB. With
+     samples, the measured macro-F1 matched the full-data run.
+4. **Pipeline.** `FeatureUnion(FlightFeatures, DelayHistoryFeatures)` →
+   `HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, class_weight="balanced")`.
+   `DelayHistoryFeatures` adds recency-weighted, smoothed delay rates per airline, airport,
+   route, scheduled flight and hour, from months strictly before the flight's own month.
+   **Evaluation** on the test months, predicted in chunks: macro-F1 (main metric), accuracy,
+   per-class precision / recall / F1, and predicted-class shares.
 5. Log to MLflow: params, data split info, metrics, classification report, confusion
    matrix, `data_md5` tag (from `dvc.lock`), `quality_gate` tag; Git commit is logged by MLflow.
 6. **Quality gate:** macro-F1 ≥ `MIN_F1_MACRO` (default 0.33; always predicting
    `on_time` scores ≈ 0.29) and every class ≥ 1 % of predictions. On failure the run
    is logged but no model is registered.
-7. Register the model (cloudpickle, `code_paths=[src]` so it loads without the repo),
-   then optionally set `@staging` (`--stage`) or `@production` (`--promote`).
+7. **Refit** (default; `--no-refit` to skip): choose the rows again with the test months
+   included and fit again, so the registered model's newest rows are the newest data
+   (including live flights). The logged test metrics stay those of the model that never saw
+   the test months.
+8. Register the model (cloudpickle, `code_paths=[src]` so it loads without the repo; the
+   signature uses the API's column types), then optionally set `@staging` (`--stage`) or
+   `@production` (`--promote`). The row counts and windows of each step are logged
+   (`n_train`, `train_months`, `n_history_extra`, `history_months`, `n_test_months`,
+   `n_train_live`, `final_*`).
 
 **Registry** (`src/models/registry.py`) uses MLflow aliases only:
 
@@ -169,7 +193,7 @@ commit (`head_sha`) the earlier one built.
 | # | Workflow | Runner | Steps | Result |
 | - | -------- | ------ | ----- | ------ |
 | 1 | Continuous Integration | GitHub-hosted | Ruff check + format check → pytest → build/push `training` and `serving` images (`:<sha>`, push skipped on PRs) | Tested images in GHCR |
-| 2 | Continuous Delivery | VM1 | Run training container (`dvc pull` → `dvc repro` → `train --sample-frac 0.1 --stage`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
+| 2 | Continuous Delivery | VM1 | Run training container (`dvc pull` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
 | 3 | Continuous Staging | VM1 | Start serving `:<sha>` against `@staging`; health + inference checks; on `main` only: `registry --from-alias staging` | Model `@production` (main only) |
 | 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; `docker compose pull/up serving-api`; health + live `/classify` check | Production API updated |
 

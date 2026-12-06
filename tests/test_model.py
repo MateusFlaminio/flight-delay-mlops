@@ -281,3 +281,113 @@ def test_load_training_params(tmp_path):
     path.write_text("training:\n  holdout: 2\n")
     with pytest.raises(ValueError):
         load_training_params(path)
+
+
+# --- data selection and memory-lean loading -----------------------------------
+
+
+def selection_frame():
+    """10 BTS flights (one per day of Jan 2023) + 3 live flights in Feb 2023."""
+    from src.data.live_data import SOURCE_COLUMN
+
+    dates = [f"2023-01-{day:02d}" for day in range(1, 11)] + [
+        "2023-02-01",
+        "2023-02-03",
+        "2023-02-02",
+    ]
+    return pd.DataFrame(
+        {
+            "FL_DATE": pd.to_datetime(dates),
+            SOURCE_COLUMN: ["bts"] * 10 + ["live"] * 3,
+        }
+    )
+
+
+def test_select_training_rows_takes_live_then_newest_bts():
+    from src.models.train import select_training_rows
+
+    flights = selection_frame()
+    recent, older = select_training_rows(flights, max_rows=5, history_rows=100)
+    # 3 live rows + the 2 newest BTS days (Jan 9, Jan 10)
+    assert sorted(recent) == [8, 9, 10, 11, 12]
+    # Every remaining row is older and used only for the history
+    assert sorted(older) == list(range(8))
+    assert not set(recent) & set(older)
+
+
+def test_select_training_rows_prefers_live_even_when_older():
+    from src.models.train import select_training_rows
+
+    flights = selection_frame()
+    flights.loc[10:, "FL_DATE"] = pd.Timestamp("2022-06-01")  # live but old dates
+    recent, _ = select_training_rows(flights, max_rows=4, history_rows=0)
+    assert sorted(recent) == [9, 10, 11, 12]
+
+
+def test_select_training_rows_samples_the_history_deterministically():
+    from src.models.train import select_training_rows
+
+    flights = selection_frame()
+    first = select_training_rows(flights, max_rows=3, history_rows=4, seed=1)
+    second = select_training_rows(flights, max_rows=3, history_rows=4, seed=1)
+    assert len(first[1]) == 4
+    assert list(first[1]) == list(second[1])
+    assert set(first[1]) <= set(range(10))  # never a recent (live) row
+
+
+def test_read_flights_is_lean_and_keeps_the_values(data_path):
+    from src.models.train import TEXT_COLUMNS, load_data, read_flights
+
+    lean = read_flights(data_path, [*INPUT_COLUMNS, TARGET_COLUMN])
+    plain = pd.read_parquet(data_path)
+    for column in TEXT_COLUMNS:
+        assert isinstance(lean[column].dtype, pd.CategoricalDtype)
+        assert list(lean[column].astype(str)) == list(plain[column])
+    assert lean["CRS_DEP_TIME"].dtype == "int16"
+    assert lean["DISTANCE"].dtype == "float32"
+    assert (lean["CRS_DEP_TIME"] == plain["CRS_DEP_TIME"]).all()
+
+    flights = load_data(data_path, live_dir=None)
+    assert list(flights[TARGET_COLUMN].astype(str)) == [
+        CLASS_NAMES[label] for label in plain[TARGET_COLUMN]
+    ]
+
+
+def test_signature_uses_the_api_types(data_path, local_mlflow):
+    """Training uses categories and small ints; the served model takes API types."""
+    version = train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+    )
+    info = mlflow.models.get_model_info(f"models:/m/{version}")
+    types = {spec.name: spec.type.name for spec in info.signature.inputs.inputs}
+    assert types["CRS_DEP_TIME"] == "long"
+    assert types["DISTANCE"] == "double"
+    assert types["OP_UNIQUE_CARRIER"] == "string"
+
+
+def test_classifier_learns_only_from_the_newest_rows(data_path, local_mlflow):
+    train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+        max_train_rows=30,
+        history_rows=10,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    params = run.data.params
+    # Gate model: the newest 30 training rows = February; 10 older rows (January)
+    # only feed the delay history
+    assert params["train_months"] == "2022-02..2022-02"
+    assert params["n_train"] == "30"
+    assert params["n_history_extra"] == "10"
+    assert params["history_months"] == "2022-01..2022-02"
+    # Registered model: refit, so its newest 30 rows are the test month (March)
+    assert params["final_train_months"] == "2022-03..2022-03"
+    assert params["n_final_history_extra"] == "10"
+    assert params["max_train_rows"] == "30"

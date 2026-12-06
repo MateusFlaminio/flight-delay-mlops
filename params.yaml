@@ -15,3 +15,6 @@ history:
 
 training:
   test_months: 3                  # newest months held out for test metrics + quality gate
+  min_test_rows: 100000           # ...grown back month by month until it has this many flights
+  max_train_rows: 1000000         # newest flights the classifier learns from (live first); ~1 GB RAM per 1M
+  history_rows: 1000000           # extra uniform sample of older flights, only for the delay history / traffic

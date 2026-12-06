@@ -146,6 +146,7 @@ def test_training_uses_live_rows_and_logs_the_sources(joined, tmp_path, monkeypa
         model_name="m",
         params={"max_iter": 5},
         test_months=1,
+        min_test_rows=0,
         gate=None,
         live_dir=joined,
     )
@@ -155,3 +156,55 @@ def test_training_uses_live_rows_and_logs_the_sources(joined, tmp_path, monkeypa
     assert run.data.params["n_test"] == "3"
     assert run.data.params["n_live_files"] == "1"
     assert run.data.tags["live_data_md5"] == live_data_version(live_files(joined))
+    # The registered model was refit with the live flights among its newest rows
+    assert run.data.params["n_final_train_live"] == "3"
+
+
+def test_a_tiny_live_test_month_grows_the_test_window(joined, tmp_path, monkeypatch):
+    """3 live flights are too few for the gate: December joins the test window."""
+    import mlflow
+
+    from src.models.train import train
+
+    monkeypatch.chdir(tmp_path)
+    mlflow.set_tracking_uri(f"sqlite:///{tmp_path / 'mlflow.db'}")
+    bts = pd.DataFrame(
+        [
+            {
+                **flight(1 + i % 28, ["AA", "DL", "UA"][i % 3], 600 + (i % 15) * 100),
+                "FL_DATE": f"{month}/{1 + i % 28}/2023 12:00:00 AM",
+                TARGET_COLUMN: [1, 1, 2, 3][i % 4],
+            }
+            for month in (10, 11, 12)
+            for i in range(30)
+        ]
+    )
+    data_path = tmp_path / "flights_clean.parquet"
+    bts.to_parquet(data_path)
+
+    train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        min_test_rows=20,
+        gate=None,
+        live_dir=joined,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    assert run.data.params["test_months"] == "2023-12..2024-01"
+    assert run.data.params["n_test"] == "33"
+    assert run.data.params["n_test_months"] == "2"
+
+
+def test_combine_keeps_lean_category_columns(joined):
+    """Live rows with codes BTS has never seen don't turn categories into text."""
+    live = load_live_flights(INPUT_COLUMNS, joined)
+    bts = pd.DataFrame([flight(10, "B6")]).assign(**{TARGET_COLUMN: ON_TIME})
+    for column in ("OP_UNIQUE_CARRIER", "ORIGIN", "DEST"):
+        bts[column] = bts[column].astype("category")
+    combined = combine_flights(bts, live)
+    assert isinstance(combined["OP_UNIQUE_CARRIER"].dtype, pd.CategoricalDtype)
+    assert set(combined["OP_UNIQUE_CARRIER"]) == {"B6", "AA", "DL", "UA"}
+    assert isinstance(combined[SOURCE_COLUMN].dtype, pd.CategoricalDtype)
+    assert list(combined[SOURCE_COLUMN]) == ["bts", "live", "live", "live"]
