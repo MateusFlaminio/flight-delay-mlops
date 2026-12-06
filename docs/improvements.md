@@ -30,7 +30,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 | Technical report | **Missing** | `docs/technical_report.md` is empty |
 | Self- and peer-assessment | Missing | Not in the repository |
 | Bonus: DVC data versioning | Done | Raw data and joined live data versioned on R2 |
-| Bonus: Continuous training | Missing | No retraining trigger or workflow |
+| Bonus: Continuous training | Partly | Workflow 5 and the alert trigger exist; the champion comparison (`compare.py`) is missing |
 
 ---
 
@@ -59,10 +59,11 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 ### P0: Technical report and assessments
 - `docs/technical_report.md` is empty. It needs the dataset/preprocessing, model and training strategy, pipeline design, monitoring approach, and results/reflection sections. The self- and peer-assessment documents are also not present.
 
-### P1: Continuous training (bonus)
-- There is no `5_continuous_training.yml` and no trigger from drift or degradation alerts. Alerts now exist: an Alertmanager receiver for `FeatureDriftDetected` / `ModelF1DropVsReference` could call `workflow_dispatch`.
-- The quality gate is an absolute threshold. There's no champion-vs-challenger comparison against the current `@production` model on the newest labelled data.
-- Retraining doesn't use the newly versioned `data/joined/` data yet.
+### P1: Continuous training (bonus), partly done (3 Dec 2026)
+- Done: `5_continuous_training.yml` (retrain in the training container, compare, promote on `main`, dispatch workflow 4) and the alert trigger (`alert_webhook.py` → `workflow_dispatch` on `main`, with a cooldown; token from the `RETRAIN_DISPATCH_TOKEN` secret via workflow 4). Workflow 5 runs with `pipefail` and compares/promotes the exact version it trained. See `architecture.md` §6.
+- Missing: `src/models/compare.py`, the champion-vs-challenger comparison on the newest labelled data (week 6, José). The workflow fails with a clear message until it exists.
+- Missing: retraining doesn't use the versioned `data/joined/` data yet. `ingest.sh` only commits `joined.dvc` locally on VM1, and `train.py` reads only `flights_clean.parquet`.
+- Untested end to end: needs the PAT in VM2's `.env` and a manual run on `main`.
 
 ### P1: Evaluate rounds from `/labels` (request_id) data
 - `evaluate_round` only supports label files joined on the 5 `JOIN_KEYS` (BTS backtests). Live ground truth arrives at `POST /labels` keyed by `request_id` (`active_labels.jsonl` → VM1 `join_and_stage.py` → `data/joined/joined_*.parquet` with list columns).
