@@ -15,6 +15,11 @@ env:
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
   GF_SECURITY_ADMIN_USER: ${{ vars.GF_SECURITY_ADMIN_USER }}
   GF_SECURITY_ADMIN_PASSWORD: ${{ secrets.GF_SECURITY_ADMIN_PASSWORD }}
+  # Alert-triggered retraining (alert-webhook-logger). Compose runs from this checkout,
+  # where VM2's git-ignored .env does not exist, so the token must come from here or
+  # every deploy would recreate the logger with the trigger off. GITHUB_REPOSITORY is
+  # already set by the runner. An unset secret leaves the trigger off.
+  RETRAIN_DISPATCH_TOKEN: ${{ secrets.RETRAIN_DISPATCH_TOKEN }}
   SOURCE_SHA: ${{ inputs.sha || github.sha }}
 
 permissions:

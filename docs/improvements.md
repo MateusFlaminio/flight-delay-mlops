@@ -60,7 +60,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 - `docs/technical_report.md` is empty. It needs the dataset/preprocessing, model and training strategy, pipeline design, monitoring approach, and results/reflection sections. The self- and peer-assessment documents are also not present.
 
 ### P1: Continuous training (bonus), partly done (3 Dec 2026)
-- Done: `5_continuous_training.yml` (retrain in the training container, compare, promote on `main`, dispatch workflow 4) and the alert trigger (`alert_webhook.py` → `repository_dispatch`, with a cooldown). See `architecture.md` §6.
+- Done: `5_continuous_training.yml` (retrain in the training container, compare, promote on `main`, dispatch workflow 4) and the alert trigger (`alert_webhook.py` → `workflow_dispatch` on `main`, with a cooldown; token from the `RETRAIN_DISPATCH_TOKEN` secret via workflow 4). Workflow 5 runs with `pipefail` and compares/promotes the exact version it trained. See `architecture.md` §6.
 - Missing: `src/models/compare.py`, the champion-vs-challenger comparison on the newest labelled data (week 6, José). The workflow fails with a clear message until it exists.
 - Missing: retraining doesn't use the versioned `data/joined/` data yet. `ingest.sh` only commits `joined.dvc` locally on VM1, and `train.py` reads only `flights_clean.parquet`.
 - Untested end to end: needs the PAT in VM2's `.env` and a manual run on `main`.

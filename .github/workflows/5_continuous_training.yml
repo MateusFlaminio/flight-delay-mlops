@@ -3,16 +3,20 @@ name: 5 - MLOps Continuous Training
 # Retrains the model in the Docker training container, compares it with the model
 # in production and, only if it wins, promotes it and redeploys the API.
 #
-# Started by hand (workflow_dispatch) or by a drift / degradation alert:
-# src/monitoring/alert_webhook.py on VM2 sends a `repository_dispatch` event of
-# type `retrain`. GitHub runs repository_dispatch on the default branch (main).
+# Started only with workflow_dispatch: by hand, or by a drift / degradation alert
+# (src/monitoring/alert_webhook.py on VM2 dispatches it on `main` with
+# reason="alert: <alertnames> (<time>)"). repository_dispatch is not used because it
+# always runs on the default branch, which is `dev`, and dev can never promote.
 #
 # The champion-vs-challenger step is src/models/compare.py. Interface:
-#   python -m src.models.compare --challenger-alias staging --champion-alias production
+#   python -m src.models.compare --challenger-version N --champion-alias production
 #   exit 0 = the challenger wins (promote it; also when there is no @production yet)
 #   exit 1 = keep the champion
 #   any other code = error
 # It may print a one-line reason on its last line of output; it is shown in the job summary.
+#
+# The version compared and promoted is the one this run trained (STAGED_VERSION), never
+# whatever @staging points to: another run (e.g. workflow 2 on dev) may have moved it.
 
 on:
   workflow_dispatch:
@@ -21,8 +25,6 @@ on:
         description: Why this retraining was started
         type: string
         default: manual
-  repository_dispatch:
-    types: [retrain]
 
 env:
   REGISTRY: ${{ vars.REGISTRY }}
@@ -31,7 +33,13 @@ env:
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
   SOURCE_SHA: ${{ github.sha }}
   SOURCE_BRANCH: ${{ github.ref_name }}
-  RETRAIN_REASON: ${{ github.event.client_payload.alertnames && join(github.event.client_payload.alertnames, ', ') || inputs.reason || 'manual' }}
+  RETRAIN_REASON: ${{ inputs.reason || 'manual' }}
+
+# An explicit `shell: bash` runs steps with `-eo pipefail`; the implicit default is only
+# `bash -e`, under which `docker run ... | tee log` hides a failed training run
+defaults:
+  run:
+    shell: bash
 
 permissions:
   actions: write
@@ -70,7 +78,8 @@ jobs:
         run: docker pull "${TRAINING_IMAGE}:${SOURCE_SHA}"
 
       # --stage registers the new version and marks it @staging. The quality gate runs
-      # inside train.py: a model that fails it is not registered and this step fails.
+      # inside train.py: a model that fails it is not registered and this step fails
+      # (pipefail, see `defaults`). The step also fails if no new version was reported.
       - name: Retrain in container and mark as staging
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.DVC_ACCESS_KEY_ID }}
@@ -87,7 +96,13 @@ jobs:
             -e MLFLOW_EXPERIMENT_NAME \
             -e MLFLOW_MODEL_NAME \
             "${TRAINING_IMAGE}:${SOURCE_SHA}" --stage | tee train.log
-          staged="$(grep -oE 'v[0-9]+ is now @staging' train.log | tail -n1 | cut -d' ' -f1 || true)"
+          # train.py prints "<model> v<N> is now @staging"; keep only N
+          staged="$(grep -oE 'v[0-9]+ is now @staging' train.log | tail -n1 | sed -E 's/^v([0-9]+).*/\1/' || true)"
+          if [ -z "$staged" ]; then
+            echo "::error::Training finished but reported no new @staging version; nothing to compare or promote."
+            exit 1
+          fi
+          echo "Trained and staged version ${staged}"
           echo "STAGED_VERSION=${staged}" >> "$GITHUB_ENV"
 
       - name: Check that the comparison step exists
@@ -98,7 +113,7 @@ jobs:
           fi
 
       # The container's entrypoint always trains, so call python directly
-      - name: Compare @staging with @production
+      - name: Compare the new version with @production
         id: compare
         run: |
           set +e
@@ -112,7 +127,7 @@ jobs:
             -e MLFLOW_EXPERIMENT_NAME \
             -e MLFLOW_MODEL_NAME \
             "${TRAINING_IMAGE}:${SOURCE_SHA}" \
-            -m src.models.compare --challenger-alias staging --champion-alias production | tee compare.log
+            -m src.models.compare --challenger-version "${STAGED_VERSION}" --champion-alias production | tee compare.log
           code="${PIPESTATUS[0]}"
           set -e
           echo "REASON_LINE=$(tail -n1 compare.log)" >> "$GITHUB_ENV"
@@ -122,8 +137,9 @@ jobs:
             *) echo "::error::compare exited with code ${code}"; exit "$code" ;;
           esac
 
-      # Only main may change production (same rule as workflow 3)
-      - name: Promote staging model to production
+      # Only main may change production (same rule as workflow 3). Promotes the version
+      # trained above by number, not through the @staging alias.
+      - name: Promote the new version to production
         id: promote
         if: ${{ steps.compare.outputs.promote == 'true' && env.SOURCE_BRANCH == 'main' }}
         run: |
@@ -136,7 +152,7 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_MODEL_NAME \
             "${TRAINING_IMAGE}:${SOURCE_SHA}" \
-            -m src.models.registry --from-alias staging
+            -m src.models.registry "${STAGED_VERSION}"
 
       # Chained with workflow_dispatch like the other stages. Stage 4 recreates the API,
       # which loads whatever @production points to.
@@ -160,7 +176,7 @@ jobs:
           {
             echo "### Continuous training"
             echo "- Trigger: \`${GITHUB_EVENT_NAME}\`, reason: ${RETRAIN_REASON}"
-            echo "- New model version (@staging): ${STAGED_VERSION:-none}"
+            echo "- New model version: ${STAGED_VERSION:-none}"
             echo "- Challenger wins: ${COMPARE_PROMOTE:-not compared}"
             [ -z "${REASON_LINE:-}" ] || echo "- Comparison: ${REASON_LINE}"
             echo "- Promoted and redeploy started: ${PROMOTED:-skipped}"

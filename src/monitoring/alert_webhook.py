@@ -7,12 +7,13 @@ appended to ALERT_LOG_DIR/alerts.jsonl with the time it was received. A failed
 log write is logged and never turns into a non-2xx reply, so Alertmanager does
 not retry forever because of a full disk.
 
-Continuous training: when GITHUB_DISPATCH_TOKEN and GITHUB_REPOSITORY are set, a
-firing alert from RETRAIN_ALERTS (drift / performance degradation) also sends a
-`repository_dispatch` event of type `retrain`, which starts workflow
-5_continuous_training.yml. At most one event is sent per RETRAIN_COOLDOWN_SECONDS,
-so a burst of alerts cannot start a burst of retrainings. The dispatch runs after the
-reply and never affects it.
+Continuous training: when RETRAIN_DISPATCH_TOKEN and GITHUB_REPOSITORY are set, a
+firing alert from RETRAIN_ALERTS (drift / performance degradation) also starts
+workflow 5_continuous_training.yml with a `workflow_dispatch` on RETRAIN_REF
+(default `main`, the only ref that may promote). `repository_dispatch` is not used:
+it always runs on the default branch, which is `dev` here. At most one run is
+started per RETRAIN_COOLDOWN_SECONDS, so a burst of alerts cannot start a burst of
+retrainings. The dispatch runs after the reply and never affects it.
 
 Usage:
     python -m src.monitoring.alert_webhook [--log-dir data/alerts] [--port 9102]
@@ -49,7 +50,8 @@ DEFAULT_RETRAIN_ALERTS = (
 )
 DEFAULT_COOLDOWN_SECONDS = 6 * 3600
 DEFAULT_GITHUB_API_URL = "https://api.github.com"
-RETRAIN_EVENT_TYPE = "retrain"
+DEFAULT_RETRAIN_WORKFLOW = "5_continuous_training.yml"
+DEFAULT_RETRAIN_REF = "main"
 LAST_DISPATCH_FILE = "last_retrain_dispatch"
 DISPATCH_TIMEOUT_SECONDS = 10
 
@@ -64,13 +66,22 @@ class RetrainConfig:
     token: str
     repository: str  # owner/repo
     api_url: str = DEFAULT_GITHUB_API_URL
+    workflow: str = DEFAULT_RETRAIN_WORKFLOW
+    ref: str = DEFAULT_RETRAIN_REF
     alerts: frozenset[str] = frozenset(DEFAULT_RETRAIN_ALERTS)
     cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS
+
+    @property
+    def dispatch_url(self) -> str:
+        return (
+            f"{self.api_url.rstrip('/')}/repos/{self.repository}"
+            f"/actions/workflows/{self.workflow}/dispatches"
+        )
 
     @classmethod
     def from_env(cls) -> RetrainConfig | None:
         """None (retraining trigger disabled) unless the token and repository are set."""
-        token = os.getenv("GITHUB_DISPATCH_TOKEN", "").strip()
+        token = os.getenv("RETRAIN_DISPATCH_TOKEN", "").strip()
         repository = os.getenv("GITHUB_REPOSITORY", "").strip()
         if not token or not repository:
             return None
@@ -80,6 +91,8 @@ class RetrainConfig:
             token=token,
             repository=repository,
             api_url=os.getenv("GITHUB_API_URL") or DEFAULT_GITHUB_API_URL,
+            workflow=os.getenv("RETRAIN_WORKFLOW") or DEFAULT_RETRAIN_WORKFLOW,
+            ref=os.getenv("RETRAIN_REF") or DEFAULT_RETRAIN_REF,
             alerts=frozenset(alerts or DEFAULT_RETRAIN_ALERTS),
             cooldown_seconds=int(
                 os.getenv("RETRAIN_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS)
@@ -159,15 +172,14 @@ def maybe_dispatch_retrain(
             )
             return False
 
+        # workflow_dispatch inputs must be strings; workflow 5 shows this as the reason
+        received_at = datetime.fromtimestamp(now, UTC).isoformat(timespec="seconds")
         body = {
-            "event_type": RETRAIN_EVENT_TYPE,
-            "client_payload": {
-                "alertnames": names,
-                "received_at": datetime.fromtimestamp(now, UTC).isoformat(),
-            },
+            "ref": config.ref,
+            "inputs": {"reason": f"alert: {', '.join(names)} ({received_at})"},
         }
         request = urllib.request.Request(
-            f"{config.api_url.rstrip('/')}/repos/{config.repository}/dispatches",
+            config.dispatch_url,
             data=json.dumps(body).encode(),
             headers={
                 "Authorization": f"Bearer {config.token}",
@@ -297,13 +309,15 @@ def main(argv: list[str] | None = None) -> None:
     logger.info("Receiving alerts on :%d%s -> %s", args.port, ALERT_PATH, args.log_dir)
     if retrain:
         logger.info(
-            "Retraining trigger on for %s (cooldown %d s)",
+            "Retraining trigger on for %s -> %s on %s (cooldown %d s)",
             sorted(retrain.alerts),
+            retrain.workflow,
+            retrain.ref,
             retrain.cooldown_seconds,
         )
     else:
         logger.info(
-            "Retraining trigger off (GITHUB_DISPATCH_TOKEN/GITHUB_REPOSITORY unset)"
+            "Retraining trigger off (RETRAIN_DISPATCH_TOKEN/GITHUB_REPOSITORY unset)"
         )
     server.serve_forever()
 

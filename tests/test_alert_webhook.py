@@ -150,12 +150,31 @@ def test_dispatch_sends_event_and_records_time(tmp_path, sent):
     assert maybe_dispatch_retrain(tmp_path, drift_payload(), CONFIG, now=1000.0)
 
     (request,) = sent
-    assert request.full_url == "https://api.github.com/repos/owner/repo/dispatches"
+    # workflow_dispatch, not repository_dispatch: the latter always runs on the
+    # default branch (dev), which can never promote
+    assert request.full_url == (
+        "https://api.github.com/repos/owner/repo"
+        "/actions/workflows/5_continuous_training.yml/dispatches"
+    )
+    assert request.get_method() == "POST"
     assert request.get_header("Authorization") == "Bearer secret"
     body = json.loads(request.data)
-    assert body["event_type"] == "retrain"
-    assert body["client_payload"]["alertnames"] == ["FeatureDriftDetected"]
+    assert body["ref"] == "main"
+    assert set(body["inputs"]) == {"reason"}
+    assert body["inputs"]["reason"].startswith("alert: FeatureDriftDetected (")
     assert float((tmp_path / "last_retrain_dispatch").read_text()) == 1000.0
+
+
+def test_dispatch_reason_lists_every_retrain_alert(tmp_path, sent):
+    payload = {
+        "alerts": [
+            {"status": "firing", "labels": {"alertname": "SubgroupF1Gap"}},
+            {"status": "firing", "labels": {"alertname": "FeatureDriftDetected"}},
+        ]
+    }
+    assert maybe_dispatch_retrain(tmp_path, payload, CONFIG, now=1000.0)
+    reason = json.loads(sent[0].data)["inputs"]["reason"]
+    assert reason.startswith("alert: FeatureDriftDetected, SubgroupF1Gap (")
 
 
 def test_no_dispatch_without_config_or_matching_alert(tmp_path, sent):
@@ -192,19 +211,35 @@ def test_unexpected_status_is_not_recorded(tmp_path, monkeypatch):
 
 
 def test_from_env(monkeypatch):
-    for name in ("GITHUB_DISPATCH_TOKEN", "GITHUB_REPOSITORY", "RETRAIN_ALERTS"):
+    for name in (
+        "RETRAIN_DISPATCH_TOKEN",
+        "GITHUB_REPOSITORY",
+        "RETRAIN_ALERTS",
+        "RETRAIN_WORKFLOW",
+        "RETRAIN_REF",
+        "GITHUB_API_URL",
+    ):
         monkeypatch.delenv(name, raising=False)
     assert RetrainConfig.from_env() is None
 
-    monkeypatch.setenv("GITHUB_DISPATCH_TOKEN", "t")
+    monkeypatch.setenv("RETRAIN_DISPATCH_TOKEN", "t")
     assert RetrainConfig.from_env() is None  # repository still missing
 
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    config = RetrainConfig.from_env()
+    assert config.ref == "main"
+    assert config.workflow == "5_continuous_training.yml"
+    assert config.dispatch_url.endswith(
+        "/repos/o/r/actions/workflows/5_continuous_training.yml/dispatches"
+    )
+
     monkeypatch.setenv("RETRAIN_ALERTS", "A, B")
     monkeypatch.setenv("RETRAIN_COOLDOWN_SECONDS", "60")
+    monkeypatch.setenv("RETRAIN_REF", "dev")
     config = RetrainConfig.from_env()
     assert config.alerts == {"A", "B"}
     assert config.cooldown_seconds == 60
+    assert config.ref == "dev"
 
 
 def test_server_dispatches_after_replying(tmp_path, monkeypatch):
