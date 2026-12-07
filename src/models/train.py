@@ -24,6 +24,7 @@ VM1 and follows drift:
 import argparse
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -144,6 +145,11 @@ SMALL_TYPES = {
 }
 SEED = 42
 PREDICT_CHUNK_ROWS = 500_000
+
+# The test window with the pre-refit model's predictions, saved in every run:
+# the registered model is refit on these months, so src/models/compare.py
+# judges it by these predictions instead of scoring the refit model itself.
+TEST_WINDOW_ARTIFACT = "comparison/test_window.parquet"
 
 
 def load_training_params(path=PARAMS_PATH):
@@ -297,6 +303,13 @@ def fit_recent(flights, recent, history_extra, params, history_params):
     Fit the feature steps on recent + older rows, the classifier on the recent
     rows only. Returns an ordinary fitted Pipeline (what the API loads).
     """
+    if history_params["train_gap_max_months"] > history_params["lag_months"]:
+        # fit() + transform() below never draws the random training gaps that
+        # DelayHistoryFeatures.fit_transform would; fail instead of ignoring it
+        raise ValueError(
+            "history train_gap_max_months > lag_months is not supported with the "
+            "row budgets (the classifier rows are transformed, not fit_transformed)"
+        )
     pipeline = build_pipeline(params, history_params)
     features, model = pipeline.named_steps["features"], pipeline.named_steps["model"]
     feature_rows = flights.iloc[np.sort(np.concatenate([recent, history_extra]))]
@@ -332,6 +345,21 @@ def api_frame(X):
         elif pd.api.types.is_float_dtype(dtype):
             X[column] = X[column].astype("float64")
     return X
+
+
+def log_test_window(test_set, y_pred):
+    """
+    Log TEST_WINDOW_ARTIFACT: the API fields of the test flights, the true label
+    (y_true) and the prediction of the model that never saw them (y_pred).
+    """
+    window = test_set[INPUT_COLUMNS].reset_index(drop=True)
+    window["y_true"] = pd.Categorical(np.asarray(test_set[TARGET_COLUMN]), LABELS)
+    window["y_pred"] = pd.Categorical(np.asarray(y_pred), LABELS)
+    folder, name = TEST_WINDOW_ARTIFACT.rsplit("/", 1)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / name
+        window.to_parquet(path, index=False)
+        mlflow.log_artifact(str(path), artifact_path=folder)
 
 
 def data_version(lock_path=ROOT / "dvc.lock", data_path=DATA_PATH):
@@ -463,6 +491,8 @@ def train(
         mlflow.log_text(report, "classification_report.txt")
 
         mlflow.log_text(matrix.to_csv(), "confusion_matrix.csv")
+        # For the champion comparison (compare.py): what the pre-refit model predicted
+        log_test_window(test_set, y_pred)
 
         # if the model is weak -> stop here and don't register it, so the API doesn't use it
         probs = check_quality_gate(metrics, gate) if gate else []

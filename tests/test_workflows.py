@@ -70,6 +70,21 @@ def test_ct_compares_and_promotes_the_version_it_trained(ct):
     assert "env.SOURCE_BRANCH == 'main'" in promote["if"]
 
 
+def test_ct_runs_the_comparison_and_caps_memory(ct):
+    # compare.py exists now: no "is it there?" guard, and both containers are capped
+    # so a heavy run is killed instead of MLflow/Postgres on VM1 (4 GB)
+    by_name = steps(ct)
+    assert "Check that the comparison step exists" not in by_name
+    assert (ROOT / "src/models/compare.py").is_file()
+    for name in (
+        "Retrain in container and mark as staging",
+        "Compare the new version with @production",
+    ):
+        assert "--memory=3g" in by_name[name]["run"], name
+    (job,) = ct["jobs"].values()
+    assert job["timeout-minutes"] > 0
+
+
 def test_cd_passes_the_dispatch_token_to_the_alert_webhook():
     # Compose runs from the runner's checkout, where VM2's .env does not exist; the
     # token must come from the workflow or every deploy turns the trigger off

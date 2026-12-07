@@ -55,6 +55,10 @@ jobs:
   retrain:
     name: Retrain, Compare and Promote
     runs-on: [self-hosted, VM1]
+    # Training fits twice (gate model + refit). Measured locally in a 3 GB container:
+    # ~3 min; VM1 has fewer cores, and dvc pull/repro comes first. Revisit after the
+    # first run on VM1 (T3.6).
+    timeout-minutes: 60
 
     steps:
       - name: Check out repository
@@ -86,7 +90,10 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_SECRET_ACCESS_KEY }}
         run: |
           echo "Retraining (reason: ${RETRAIN_REASON})..."
+          # --memory: VM1 has 4 GB shared with MLflow and Postgres; if training ever
+          # needs more, it is killed instead of them (same limit as workflow 2)
           docker run --rm \
+            --memory=3g \
             --user "$(id -u):$(id -g)" \
             --network host \
             -v "$GITHUB_WORKSPACE:/workspace" \
@@ -105,19 +112,13 @@ jobs:
           echo "Trained and staged version ${staged}"
           echo "STAGED_VERSION=${staged}" >> "$GITHUB_ENV"
 
-      - name: Check that the comparison step exists
-        run: |
-          if [ ! -f src/models/compare.py ]; then
-            echo "::error::src/models/compare.py is missing: the champion-vs-challenger comparison (week 6, Jose) is not implemented yet. The new model stays @staging and production is untouched."
-            exit 1
-          fi
-
       # The container's entrypoint always trains, so call python directly
       - name: Compare the new version with @production
         id: compare
         run: |
           set +e
           docker run --rm \
+            --memory=3g \
             --entrypoint python \
             --user "$(id -u):$(id -g)" \
             --network host \

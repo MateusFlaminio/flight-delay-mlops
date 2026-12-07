@@ -238,8 +238,22 @@ alias, because workflow 2 on `dev` may have moved it.
 
 The comparison is `python -m src.models.compare --challenger-version <N> --champion-alias production`.
 Exit code 0 = the new model wins (also when there is no `@production` yet), 1 = keep the current
-one, anything else = error. The last line it prints goes into the job summary. The workflow
-fails with an explicit message while `src/models/compare.py` does not exist.
+one, anything else = error. The last line it prints goes into the job summary, and the decision
+is saved as `compare_*` tags on the new version.
+
+The rule has to work around the refit (§4): the registered model was refit on the test months,
+so it can't be scored on them fairly. Instead:
+
+- **Challenger:** judged by the predictions of its **pre-refit** model. `train.py` logs the test
+  window (the 10 API fields, `y_true`, `y_pred`) as `comparison/test_window.parquet`.
+- **Champion:** scored on the same flights, but only in months **after its `final_train_months`**
+  (older runs: their `train_months` / `test_months`). Both models are scored on exactly those
+  flights.
+- **Win:** at least 100 such flights, macro-F1 at least **0.01** higher, and the worst airline /
+  origin subgroup macro-F1 (≥ 30 flights) no more than **0.02** lower than the champion's.
+  Otherwise, including "no new months" (a retrain on the same data), the champion is kept.
+
+Both containers (training, comparison) run with `--memory=3g`; the job has `timeout-minutes: 60`.
 
 Known limitation: training still reads only `flights_clean.parquet` with a fixed seed, so a retraining
 without new data gives the same model and the comparison keeps the champion. Retraining on the live

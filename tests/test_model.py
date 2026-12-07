@@ -20,6 +20,7 @@ from src.models.registry import (
 from src.models.train import (
     CLASS_NAMES,
     INPUT_COLUMNS,
+    TEST_WINDOW_ARTIFACT,
     QualityGateError,
     check_quality_gate,
     evaluate,
@@ -391,3 +392,48 @@ def test_classifier_learns_only_from_the_newest_rows(data_path, local_mlflow):
     assert params["final_train_months"] == "2022-03..2022-03"
     assert params["n_final_history_extra"] == "10"
     assert params["max_train_rows"] == "30"
+
+
+def test_run_logs_the_test_window_with_pre_refit_predictions(data_path, local_mlflow):
+    """compare.py judges the refit model by what the pre-refit model predicted."""
+    train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    path = mlflow.artifacts.download_artifacts(
+        run_id=run.info.run_id, artifact_path=TEST_WINDOW_ARTIFACT
+    )
+    window = pd.read_parquet(path)
+    assert list(window.columns) == [*INPUT_COLUMNS, "y_true", "y_pred"]
+    assert len(window) == int(run.data.params["n_test"])
+    assert set(window["y_true"].astype(str)) <= set(CLASS_NAMES.values())
+    assert set(window["y_pred"].astype(str)) <= set(CLASS_NAMES.values())
+    # the test month only (March)
+    assert set(pd.to_datetime(window["FL_DATE"]).dt.month) == {3}
+
+
+def test_retrain_on_the_same_data_keeps_the_champion(
+    data_path, local_mlflow, monkeypatch, capsys
+):
+    """train.py -> compare.py: the champion was refit on the test month, so a
+    challenger trained on the same data has no new months to be judged on."""
+    from src.models import compare
+
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "m")
+    kwargs = {
+        "data_path": data_path,
+        "model_name": "m",
+        "params": {"max_iter": 5},
+        "test_months": 1,
+    }
+    train(**kwargs, gate=None, promote=True)
+    challenger = train(**kwargs, gate=None)
+
+    code = compare.main(["--challenger-version", challenger])
+
+    assert code == compare.KEEP
+    assert "after 2022-03" in capsys.readouterr().out.strip().splitlines()[-1]
