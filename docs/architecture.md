@@ -200,6 +200,51 @@ commit (`head_sha`) the earlier one built.
 Concurrency groups (`vm1-staging`, `vm2-production`) prevent overlapping runs on
 the same VM. `dev` exercises stages 1–3 without touching production.
 
+### Continuous training (workflow 5)
+
+`5_continuous_training.yml` retrains the model and replaces production only if the new
+model is better. It runs on VM1, in the `training` image, and starts in two ways:
+
+- by hand (`workflow_dispatch`, with a `reason` input);
+- from an alert: when `FeatureDriftDetected`, `ModelF1DropVsReference` or `SubgroupF1Gap`
+  fires, `src/monitoring/alert_webhook.py` on VM2 calls the same `workflow_dispatch` on
+  `main` (`RETRAIN_REF`), with `reason="alert: <alertnames> (<time>)"`. It doesn't use
+  `repository_dispatch`, because that always runs on the repository's default branch, which
+  is `dev`, where promotion is skipped. The webhook needs `RETRAIN_DISPATCH_TOKEN`, a
+  fine-grained token for this repository with *Actions: read and write*, and
+  `GITHUB_REPOSITORY`. Workflow 4 provides both when it deploys: the token comes from the
+  repository secret `RETRAIN_DISPATCH_TOKEN`, and the runner sets `GITHUB_REPOSITORY`.
+  They can't come from VM2's `.env`, because compose runs from the runner's checkout,
+  which doesn't contain that git-ignored file. An unset secret switches the trigger off.
+  At most one run is started per `RETRAIN_COOLDOWN_SECONDS` (default 6 h). The time of the
+  last one is kept in `alerts_log/last_retrain_dispatch`. The cooldown is there because the
+  drift and F1 gauges stay set until the next round, and Alertmanager repeats warnings
+  every 12 h. `RETRAIN_ALERTS` changes the alert list.
+
+Steps:
+1. Train with `--stage` on all the data. The absolute quality gate in `train.py` still
+   applies.
+2. Read the new version number from the training output (`STAGED_VERSION`).
+3. Compare that version with `@production`.
+4. If the new model wins and the ref is `main`, promote that exact version
+   (`registry <version>`) and dispatch workflow 4. Workflow 4 recreates `serving-api`,
+   because the API loads `@production` only at startup. When the model doesn't win,
+   `@production` isn't touched and the new version just stays `@staging`.
+
+Steps run with `bash -eo pipefail` (`defaults.run.shell: bash`), so a failed training run
+fails the job even though its output is piped through `tee`. The job also fails if training
+reports no new version. The comparison and the promotion never go through the `@staging`
+alias, because workflow 2 on `dev` may have moved it.
+
+The comparison is `python -m src.models.compare --challenger-version <N> --champion-alias production`.
+Exit code 0 = the new model wins (also when there is no `@production` yet), 1 = keep the current
+one, anything else = error. The last line it prints goes into the job summary. The workflow
+fails with an explicit message while `src/models/compare.py` does not exist.
+
+Known limitation: training still reads only `flights_clean.parquet` with a fixed seed, so a retraining
+without new data gives the same model and the comparison keeps the champion. Retraining on the live
+ground truth needs `data/joined/` to be pushed to the DVC remote and used by `train.py`.
+
 ## 7. Delayed labels and data ingestion (VM2 → VM1)
 
 Detailed in [`dvc_live.md`](dvc_live.md).

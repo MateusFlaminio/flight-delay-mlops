@@ -15,6 +15,11 @@ env:
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
   GF_SECURITY_ADMIN_USER: ${{ vars.GF_SECURITY_ADMIN_USER }}
   GF_SECURITY_ADMIN_PASSWORD: ${{ secrets.GF_SECURITY_ADMIN_PASSWORD }}
+  # Alert-triggered retraining (alert-webhook-logger). Compose runs from this checkout,
+  # where VM2's git-ignored .env does not exist, so the token must come from here or
+  # every deploy would recreate the logger with the trigger off. GITHUB_REPOSITORY is
+  # already set by the runner. An unset secret leaves the trigger off.
+  RETRAIN_DISPATCH_TOKEN: ${{ secrets.RETRAIN_DISPATCH_TOKEN }}
   SOURCE_SHA: ${{ inputs.sha || github.sha }}
 
 permissions:
@@ -61,6 +66,9 @@ jobs:
           docker compose -f infrastructure/vm2_production/docker-compose.yml pull serving-api monitoring-jobs monitoring-exporter alert-webhook-logger
           echo "Starting production serving-api and monitoring containers on VM2..."
           docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --remove-orphans serving-api monitoring-jobs monitoring-exporter alert-webhook-logger alertmanager prometheus grafana
+          # The API loads @production only at startup. When the model changed but the image did not
+          # (continuous training), `up -d` leaves the old container running, so recreate it
+          docker compose -f infrastructure/vm2_production/docker-compose.yml up -d --force-recreate --no-deps serving-api
           # Bind-mounted rule/routing/provisioning files don't recreate the containers; restart to
           # load changes (Grafana reads provisioned datasources, e.g. Alertmanager, only at startup)
           docker compose -f infrastructure/vm2_production/docker-compose.yml restart prometheus alertmanager grafana

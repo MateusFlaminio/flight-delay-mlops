@@ -169,12 +169,14 @@ Invalid payloads return 422. Request log format: [`docs/api_reference.md`](docs/
 | `2_continuous_delivery.yml` | after 1 succeeds | `[self-hosted, VM1]` | Train in the training container, register, set `@staging`, smoke-test serving, push `serving:staging` |
 | `3_continuous_staging.yml` | after 2 succeeds | `[self-hosted, VM1]` | Re-test serving with the staging model; **on `main` only** promote `@staging` → `@production` |
 | `4_continuous_deployment.yml` | after 3 succeeds on `main` | `[self-hosted, VM2]` | Tag `serving:production`, redeploy `serving-api` and the monitoring stack on VM2, health + inference checks |
+| `5_continuous_training.yml` | manual, or a drift / degradation alert (`workflow_dispatch` on `main`) | `[self-hosted, VM1]` | Retrain in the training container, compare the new version with `@production`, promote it only if it wins (`main` only), then dispatch workflow 4 |
 
 Pushes to `dev` are fully tested but never change production. Required repository
 configuration:
 
 - **Variables:** `REGISTRY`, `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_NAME`, `MLFLOW_MODEL_NAME`, `GF_SECURITY_ADMIN_USER`
 - **Secrets:** `DVC_ACCESS_KEY_ID`, `DVC_SECRET_ACCESS_KEY`, `GF_SECURITY_ADMIN_PASSWORD`
+- **Optional secret (alert-triggered retraining):** `RETRAIN_DISPATCH_TOKEN`, a fine-grained token for this repository with *Actions: read and write*. Workflow 4 passes it to `alert-webhook-logger` on VM2; without it, the trigger is off (see `docs/architecture.md` §6).
 
 ---
 
