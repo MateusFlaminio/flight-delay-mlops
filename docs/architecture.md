@@ -226,10 +226,21 @@ Steps:
    applies.
 2. Read the new version number from the training output (`STAGED_VERSION`).
 3. Compare that version with `@production`.
-4. If the new model wins and the ref is `main`, promote that exact version
+4. If the new model wins, **smoke-test** it in the serving image that workflow 4 will deploy
+   (`serving:<sha>`), on VM1 port 8081:
+   - `/health` must report exactly `STAGED_VERSION`. The container loads `@staging`, which
+     this run set; workflows 2 and 3 share its concurrency group, so they can't move it
+     meanwhile.
+   - `/classify` gets two `sandbox` flights, one with a carrier and airports the model has
+     never seen, and must return one label per flight.
+
+   The comparison scores the model with sklearn directly. So only this step catches failures
+   that appear only in serving, such as a model signature the API's requests don't match.
+   It runs on `dev` too, which never promotes.
+5. If the smoke test passes and the ref is `main`, promote that exact version
    (`registry <version>`) and dispatch workflow 4. Workflow 4 recreates `serving-api`,
-   because the API loads `@production` only at startup. When the model doesn't win,
-   `@production` isn't touched and the new version just stays `@staging`.
+   because the API loads `@production` only at startup. When the model doesn't win or the
+   smoke test fails, `@production` isn't touched and the new version just stays `@staging`.
 
 Steps run with `bash -eo pipefail` (`defaults.run.shell: bash`), so a failed training run
 fails the job even though its output is piped through `tee`. The job also fails if training

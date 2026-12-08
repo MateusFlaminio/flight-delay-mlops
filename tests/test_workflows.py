@@ -100,3 +100,55 @@ def test_cd_passes_the_dispatch_token_to_the_alert_webhook():
     assert env["RETRAIN_DISPATCH_TOKEN"] == "${RETRAIN_DISPATCH_TOKEN:-}"
     # Set by the runner in workflow 4 (owner/repo)
     assert env["GITHUB_REPOSITORY"] == "${GITHUB_REPOSITORY:-}"
+
+
+def test_ct_smoke_tests_the_new_version_before_promoting(ct):
+    # The comparison scores the model with sklearn directly; only the serving image
+    # shows serving-only failures (e.g. a signature the API's requests don't match)
+    (job,) = ct["jobs"].values()
+    order = [step["name"] for step in job["steps"]]
+    smoke_name = "Smoke-test the new version in the serving image"
+    smoke = steps(ct)[smoke_name]
+    promote = steps(ct)["Promote the new version to production"]
+
+    assert (
+        order.index("Compare the new version with @production")
+        < order.index(smoke_name)
+        < order.index("Promote the new version to production")
+    )
+    assert "steps.compare.outputs.promote == 'true'" in smoke["if"]
+    assert "steps.smoke.outcome == 'success'" in promote["if"]
+
+    script = smoke["run"]
+    # the image workflow 4 deploys, with the version this run trained
+    assert '"${IMAGE_REPOSITORY}:${SOURCE_SHA}"' in script
+    assert smoke["env"]["MODEL_ALIAS"] == "staging"
+    assert '"model_version\\":\\"${STAGED_VERSION}\\"' in script
+    # same patience as workflow 4's health check, sandbox so monitoring ignores it
+    assert "--retry 20" in script
+    assert '"mode":"sandbox"' in script
+    assert '"mode":"live"' not in script
+
+
+def test_ct_always_removes_the_smoke_test_container(ct):
+    cleanup = steps(ct)["Remove the smoke-test container"]
+    assert cleanup["if"] == "always()"
+    assert "docker rm -f ct-serving-app" in cleanup["run"]
+
+
+def smoke_test_payload(ct) -> dict:
+    """The JSON body the smoke test posts to /classify, as the API receives it."""
+    import json
+    import re
+
+    script = steps(ct)["Smoke-test the new version in the serving image"]["run"]
+    body = re.search(r"-d '(\{.*?\})'\)", script, re.DOTALL).group(1)
+    return json.loads(re.sub(r"\$\{\{[^}]*\}\}", "0", body))
+
+
+def test_ct_smoke_test_payload_is_a_valid_api_request(ct):
+    from serving.schemas import BatchInferenceRequest
+
+    request = BatchInferenceRequest(**smoke_test_payload(ct))
+    assert request.mode == "sandbox"
+    assert len(request.instances) == 2

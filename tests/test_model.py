@@ -240,6 +240,34 @@ def test_model_trained_on_datetime_dates_serves_api_requests(
     assert len(response.json()["classifications"]) == 5
 
 
+def test_workflow_5_smoke_test_request_is_served(data_path, local_mlflow, monkeypatch):
+    """The exact request workflow 5 sends before promoting (one known flight, one
+    with an unseen carrier and airports) gets one label per flight."""
+    from tests.test_workflows import CT_WORKFLOW, load, smoke_test_payload
+
+    version = train(
+        data_path=data_path,
+        model_name="test_model",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+        stage=True,
+    )
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", mlflow.get_tracking_uri())
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "test_model")
+    monkeypatch.setenv("MODEL_ALIAS", "staging")
+    with TestClient(app) as client:
+        health = client.get("/health")
+        response = client.post("/classify", json=smoke_test_payload(load(CT_WORKFLOW)))
+    app.state.model = None
+
+    assert health.json()["model_version"] == version
+    assert response.status_code == 200, response.text
+    labels = response.json()["classifications"]
+    assert len(labels) == 2
+    assert set(labels) <= set(CLASS_NAMES.values())
+
+
 def test_run_logs_data_provenance(data_path, local_mlflow):
     train(
         data_path=data_path,
