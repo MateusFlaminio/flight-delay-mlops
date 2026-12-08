@@ -20,6 +20,9 @@ env:
   # every deploy would recreate the logger with the trigger off. GITHUB_REPOSITORY is
   # already set by the runner. An unset secret leaves the trigger off.
   RETRAIN_DISPATCH_TOKEN: ${{ secrets.RETRAIN_DISPATCH_TOKEN }}
+  # Absolute host folder for the API's batch logs, watched by VM2's rotation cron. Compose
+  # runs from this checkout, so a relative path would land inside it (see the check below).
+  INFERENCE_DATA_DIR: ${{ vars.INFERENCE_DATA_DIR }}
   SOURCE_SHA: ${{ inputs.sha || github.sha }}
 
 permissions:
@@ -60,6 +63,23 @@ jobs:
           docker tag "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}" "${IMAGE_REPOSITORY}:production"
           docker push "${IMAGE_REPOSITORY}:production"
 
+      # Without this, the API would write its batch logs inside this checkout, where the
+      # next run's `git clean -ffdx` deletes them, and VM1 would silently get no live data
+      - name: Check the inference log folder
+        run: |
+          case "${INFERENCE_DATA_DIR}" in
+            /*) ;;
+            *) echo "::error::Set the repository variable INFERENCE_DATA_DIR to the absolute folder VM2's rotation cron watches (e.g. /home/admin/flight-delay-mlops/serving/data/inference), got '${INFERENCE_DATA_DIR}'."; exit 1 ;;
+          esac
+          case "${INFERENCE_DATA_DIR}/" in
+            "${GITHUB_WORKSPACE}"/*) echo "::error::INFERENCE_DATA_DIR is inside the runner's checkout, which is cleaned on every run."; exit 1 ;;
+          esac
+          if [ ! -d "${INFERENCE_DATA_DIR}/ready" ]; then
+            echo "::error::${INFERENCE_DATA_DIR}/ready does not exist: run infrastructure/vm2_production/scripts/vm2_setup.sh on VM2 first."
+            exit 1
+          fi
+          echo "API batch logs -> ${INFERENCE_DATA_DIR}"
+
       - name: Pull and Deploy Production Stack
         run: |
           echo "Pulling production image on VM2..."
@@ -78,9 +98,11 @@ jobs:
           # /health returns 503 until the model is loaded from MLflow
           curl -f --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8080/health || (echo "Production health check failed!" && exit 1)
           echo "Verifying /classify inference..."
+          # sandbox: a test request must not enter drift / performance monitoring or the
+          # live data that VM1 ingests and trains on
           curl -f -X POST http://localhost:8080/classify \
             -H "Content-Type: application/json" \
-            -d '{"request_id":"${{ github.run_id }}-${{ github.run_attempt }}-production","mode":"live","instances": [{
+            -d '{"request_id":"${{ github.run_id }}-${{ github.run_attempt }}-production","mode":"sandbox","instances": [{
            "DAY_OF_WEEK": 1,
            "FL_DATE": "2024-01-15",
            "OP_UNIQUE_CARRIER": "AA",

@@ -285,3 +285,81 @@ def test_small_subgroups_are_ignored_by_the_subgroup_check():
     vetoed = cmp.decide(window, perfect, unseen_end(), min_subgroup_samples=100)
     assert vetoed.code == cmp.KEEP
     assert "worst airline" in vetoed.reason
+
+
+LEGACY_MODULE = '''
+import numpy as np
+
+
+class LegacyChampion:
+    """Stands for a model class that only exists in an older version of `src`."""
+
+    def predict(self, X):
+        return np.array(["on_time"] * len(X))
+'''
+
+LEGACY_LOGGER = """
+import sys
+
+import mlflow
+
+legacy_root, tracking_uri, name = sys.argv[1:]
+sys.path.insert(0, legacy_root)
+from src.legacy_champion import LegacyChampion
+
+mlflow.set_tracking_uri(tracking_uri)
+with mlflow.start_run():
+    mlflow.log_param("final_train_months", "2022-01..2022-06")
+    info = mlflow.sklearn.log_model(
+        LegacyChampion(),
+        name="model",
+        registered_model_name=name,
+        code_paths=[legacy_root + "/src"],
+        serialization_format="cloudpickle",
+    )
+print(info.registered_model_version)
+"""
+
+
+def test_champion_trained_with_older_code_is_scored_with_its_own_code(
+    local_mlflow, tmp_path, capsys
+):
+    """Regression: v5 (older FlightFeatures) failed with "'FlightFeatures' object
+    has no attribute 'encoder_'" because the comparison loaded it next to today's
+    `src`. The champion must run with the `src` saved in its own code_paths."""
+    import subprocess
+    import sys
+
+    legacy_root = tmp_path / "legacy"
+    (legacy_root / "src").mkdir(parents=True)
+    (legacy_root / "src/__init__.py").write_text("")
+    (legacy_root / "src/legacy_champion.py").write_text(LEGACY_MODULE)
+    # Logged from another process: today's `src` has no legacy_champion module
+    logged = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            LEGACY_LOGGER,
+            str(legacy_root),
+            mlflow.get_tracking_uri(),
+            NAME,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    champion = logged.stdout.strip().splitlines()[-1]
+    local_mlflow.set_registered_model_alias(NAME, PRODUCTION_ALIAS, champion)
+    # Loading it here, where `src` is the repository's, fails the old way
+    with pytest.raises(ModuleNotFoundError):
+        mlflow.sklearn.load_model(f"models:/{NAME}/{champion}")
+    challenger = register(local_mlflow, "2023-09..2023-12", window=flights())
+
+    code, reason = run_main(challenger, capsys)
+
+    assert code == cmp.WIN, reason
+    tags = local_mlflow.get_model_version(NAME, challenger).tags
+    assert tags["compare_champion_version"] == champion
+    assert "compare_champion_f1_macro" in tags  # the champion was actually scored

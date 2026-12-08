@@ -36,6 +36,7 @@ The decision is also saved as tags on the challenger version (compare_*).
 import argparse
 import math
 import re
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -107,13 +108,75 @@ def load_test_window(client, run_id):
         return pd.read_parquet(path)
 
 
-def predict(model, flights, chunk_rows=PREDICT_CHUNK_ROWS):
-    """The model's predictions, in chunks, with the column types the API sends."""
-    parts = [
-        np.asarray(model.predict(api_frame(flights.iloc[start : start + chunk_rows])))
-        for start in range(0, len(flights), chunk_rows)
-    ]
-    return np.concatenate(parts).astype(str) if parts else np.array([], dtype=str)
+# Runs in a separate, isolated Python process (see predict_isolated). It must not
+# import `src`: the model's own copy of it (code_paths) has to be the one that loads.
+_SCORER = """
+import sys
+
+import mlflow
+import pandas as pd
+
+tracking_uri, registry_uri, model_uri, flights_path, out_path, chunk = sys.argv[1:]
+mlflow.set_tracking_uri(tracking_uri)
+mlflow.set_registry_uri(registry_uri)
+model = mlflow.pyfunc.load_model(model_uri)
+flights = pd.read_parquet(flights_path)
+chunk = int(chunk)
+parts = [
+    pd.Series(model.predict(flights.iloc[start : start + chunk])).astype(str)
+    for start in range(0, len(flights), chunk)
+]
+labels = pd.concat(parts, ignore_index=True) if parts else pd.Series([], dtype=str)
+pd.DataFrame({"y_pred": labels}).to_parquet(out_path, index=False)
+"""
+
+
+def predict_isolated(model_uri, flights, chunk_rows=PREDICT_CHUNK_ROWS):
+    """
+    The model's predictions, from a fresh `python -I` process, run outside the
+    repository, with the column types the API sends.
+
+    A registered model is a cloudpickle that refers to the classes in `src`, and
+    MLflow loads it with the copy of `src` saved next to it (code_paths). That copy
+    only wins when no other `src` is importable. In this process the current `src`
+    is already imported, so an older champion would be rebuilt with today's classes
+    and break (e.g. "'FlightFeatures' object has no attribute 'encoder_'"). In the
+    isolated process the champion runs with its own code, as in its serving image,
+    through pyfunc, which also enforces its signature like the API does.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        flights_path = Path(tmp) / "flights.parquet"
+        out_path = Path(tmp) / "predictions.parquet"
+        api_frame(flights).reset_index(drop=True).to_parquet(flights_path, index=False)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",  # no cwd / PYTHONPATH on sys.path: only the model's code_paths
+                "-c",
+                _SCORER,
+                mlflow.get_tracking_uri(),
+                mlflow.get_registry_uri(),
+                model_uri,
+                str(flights_path),
+                str(out_path),
+                str(chunk_rows),
+            ],
+            cwd=tmp,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip().splitlines()
+            raise RuntimeError(
+                f"scoring {model_uri} failed: {detail[-1] if detail else 'no output'}"
+            )
+        predictions = pd.read_parquet(out_path)["y_pred"].to_numpy().astype(str)
+    if len(predictions) != len(flights):
+        raise RuntimeError(
+            f"{model_uri} returned {len(predictions)} predictions for {len(flights)} flights"
+        )
+    return predictions
 
 
 def worst_subgroup_f1(flights, y_pred, min_samples=DEFAULT_MIN_SUBGROUP_SAMPLES):
@@ -234,8 +297,10 @@ def compare(
                 f"champion v{champion.version}'s run logs none of {TRAINED_MONTH_PARAMS}"
             )
         window = load_test_window(client, challenger.run_id)
-        model = mlflow.sklearn.load_model(f"models:/{model_name}/{champion.version}")
-        decision = decide(window, lambda X: predict(model, X), end_month, **rule)
+        champion_uri = f"models:/{model_name}/{champion.version}"
+        decision = decide(
+            window, lambda X: predict_isolated(champion_uri, X), end_month, **rule
+        )
         decision.tags["compare_champion_version"] = str(champion.version)
 
     tags = {

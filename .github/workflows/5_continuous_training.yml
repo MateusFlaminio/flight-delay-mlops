@@ -31,6 +31,8 @@ env:
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+  # Path of VM1's own clone, where the ingest cron commits data/joined.dvc
+  VM1_REPO_DIR: ${{ vars.VM1_REPO_DIR }}
   SOURCE_SHA: ${{ github.sha }}
   SOURCE_BRANCH: ${{ github.ref_name }}
   RETRAIN_REASON: ${{ inputs.reason || 'manual' }}
@@ -66,10 +68,16 @@ jobs:
         with:
           ref: ${{ env.SOURCE_SHA }}
 
+      # The live data (data/joined) is versioned in VM1's own clone, not in git: copy its
+      # committed DVC pointer here, so the training container pulls that version from R2
+      - name: Fetch the live-data pointer from VM1's clone
+        run: bash infrastructure/vm1_tracking/scripts/fetch_joined_pointer.sh
+
       - name: Set lowercase image repository
         run: |
           repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           echo "TRAINING_IMAGE=${REGISTRY}/${repository}/training" >> "$GITHUB_ENV"
+          echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
 
       - name: Log in to Container Registry
         uses: docker/login-action@v3
@@ -111,6 +119,13 @@ jobs:
           fi
           echo "Trained and staged version ${staged}"
           echo "STAGED_VERSION=${staged}" >> "$GITHUB_ENV"
+          # train.py prints "live rows in the registered model: N"; 0 means the live data
+          # (data/joined) didn't reach this run, so the comparison will find no new months
+          live="$(grep -oE 'live rows in the registered model: [0-9,]+' train.log | tail -n1 | grep -oE '[0-9,]+$' | tr -d , || true)"
+          echo "LIVE_ROWS=${live:-unknown}" >> "$GITHUB_ENV"
+          if [ "${live:-0}" = "0" ]; then
+            echo "::warning::The new model was trained without live data (data/joined): check the 'Fetch the live-data pointer' step."
+          fi
 
       # The container's entrypoint always trains, so call python directly
       - name: Compare the new version with @production
@@ -138,11 +153,72 @@ jobs:
             *) echo "::error::compare exited with code ${code}"; exit "$code" ;;
           esac
 
+      # Before production moves, the new version must load and answer in the API image
+      # that workflow 4 deploys (serving:<SOURCE_SHA>). The comparison scores the model
+      # with sklearn directly, so it can't catch serving-only failures (e.g. a model
+      # signature the API's requests don't match). Loaded through @staging, which this
+      # run set: workflows 2 and 3 can't move it meanwhile (same concurrency group), and
+      # /health must report STAGED_VERSION. Requests are sandbox, so monitoring ignores them.
+      - name: Smoke-test the new version in the serving image
+        id: smoke
+        if: ${{ steps.compare.outputs.promote == 'true' }}
+        env:
+          MODEL_ALIAS: staging
+        run: |
+          docker pull "${IMAGE_REPOSITORY}:${SOURCE_SHA}"
+          docker rm -f ct-serving-app 2>/dev/null || true
+          docker run -d \
+            --name ct-serving-app \
+            -p 8081:8000 \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_MODEL_NAME \
+            -e MODEL_ALIAS \
+            "${IMAGE_REPOSITORY}:${SOURCE_SHA}"
+
+          # /health returns 503 until the model is loaded; the delay-history model is
+          # bigger than the old one, so allow as long as workflow 4 does (20 x 3 s)
+          health="$(curl -fsS --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8081/health)"
+          echo "${health}"
+          if ! grep -q "\"model_version\":\"${STAGED_VERSION}\"" <<< "${health}"; then
+            echo "::error::The serving container loaded a different version than v${STAGED_VERSION}."
+            exit 1
+          fi
+
+          # Two flights, the second with a carrier and airports the model has never seen
+          # (they must fall back, not fail): exactly one label per flight is expected
+          response="$(curl -fsS -X POST http://localhost:8081/classify \
+            -H "Content-Type: application/json" \
+            -d '{"request_id":"${{ github.run_id }}-${{ github.run_attempt }}-ct-smoke","mode":"sandbox","instances": [
+              {"DAY_OF_WEEK": 1, "FL_DATE": "2024-01-15", "OP_UNIQUE_CARRIER": "AA",
+               "ORIGIN": "JFK", "ORIGIN_CITY_NAME": "New York, NY", "DEST": "LAX",
+               "DEST_CITY_NAME": "Los Angeles, CA", "CRS_DEP_TIME": 800,
+               "CRS_ARR_TIME": 1100, "DISTANCE": 2475.0},
+              {"DAY_OF_WEEK": 5, "FL_DATE": "2024-06-07", "OP_UNIQUE_CARRIER": "ZZ",
+               "ORIGIN": "QQQ", "ORIGIN_CITY_NAME": "Nowhere, XX", "DEST": "WWW",
+               "DEST_CITY_NAME": "Elsewhere, YY", "CRS_DEP_TIME": 2359,
+               "CRS_ARR_TIME": 115, "DISTANCE": 300.0}
+            ]}')"
+          echo "${response}"
+          labels="$(grep -oE '"(on_time|moderate_delay|severe_delay)"' <<< "${response}" | wc -l || true)"
+          if [ "${labels}" -ne 2 ]; then
+            echo "::error::/classify returned ${labels} labels for 2 flights."
+            exit 1
+          fi
+
+      - name: Show serving logs on failure
+        if: ${{ failure() && steps.smoke.outcome == 'failure' }}
+        run: docker logs ct-serving-app || true
+
+      - name: Remove the smoke-test container
+        if: always()
+        run: docker rm -f ct-serving-app || true
+
       # Only main may change production (same rule as workflow 3). Promotes the version
-      # trained above by number, not through the @staging alias.
+      # trained above by number, not through the @staging alias, and only after the
+      # smoke test passed.
       - name: Promote the new version to production
         id: promote
-        if: ${{ steps.compare.outputs.promote == 'true' && env.SOURCE_BRANCH == 'main' }}
+        if: ${{ steps.compare.outputs.promote == 'true' && steps.smoke.outcome == 'success' && env.SOURCE_BRANCH == 'main' }}
         run: |
           docker run --rm \
             --entrypoint python \
@@ -172,13 +248,16 @@ jobs:
         if: always()
         env:
           COMPARE_PROMOTE: ${{ steps.compare.outputs.promote }}
+          SMOKE_TEST: ${{ steps.smoke.outcome }}
           PROMOTED: ${{ steps.promote.outcome }}
         run: |
           {
             echo "### Continuous training"
             echo "- Trigger: \`${GITHUB_EVENT_NAME}\`, reason: ${RETRAIN_REASON}"
             echo "- New model version: ${STAGED_VERSION:-none}"
+            echo "- Live rows used: ${LIVE_ROWS:-unknown}"
             echo "- Challenger wins: ${COMPARE_PROMOTE:-not compared}"
             [ -z "${REASON_LINE:-}" ] || echo "- Comparison: ${REASON_LINE}"
+            echo "- Serving smoke test: ${SMOKE_TEST:-skipped}"
             echo "- Promoted and redeploy started: ${PROMOTED:-skipped}"
           } >> "$GITHUB_STEP_SUMMARY"

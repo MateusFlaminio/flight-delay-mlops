@@ -178,7 +178,7 @@ CSV report (`date_time_problems.csv`) if any are malformed.
 | Log | Writer | Location | Granularity | Used by |
 | --- | ------ | -------- | ----------- | ------- |
 | `requests-YYYY-MM-DD.jsonl` | `serving/request_log.py` | `REQUEST_LOG_DIR` (named volume `request_logs` on VM2) | one line per flight | drift detection, `src/monitoring/evaluation.py` |
-| `active.jsonl` | `log_inference` (background task) | `INFERENCE_LOG_DIR` (bind mount `data/inference`) | one line per batch | VM1 ingest (`join_and_stage.py`) |
+| `active.jsonl` | `log_inference` (background task) | `INFERENCE_LOG_DIR` (bind mount of `INFERENCE_DATA_DIR`, default `serving/data/inference`) | one line per batch | VM1 ingest (`join_and_stage.py`) |
 | `active_labels.jsonl` | `/labels` | `INFERENCE_LOG_DIR` | one line per label request | VM1 ingest |
 
 **Prometheus metrics:** `flight_delay_predictions_total{predicted_class,mode}`,
@@ -193,7 +193,7 @@ commit (`head_sha`) the earlier one built.
 | # | Workflow | Runner | Steps | Result |
 | - | -------- | ------ | ----- | ------ |
 | 1 | Continuous Integration | GitHub-hosted | Ruff check + format check → pytest → build/push `training` and `serving` images (`:<sha>`, push skipped on PRs) | Tested images in GHCR |
-| 2 | Continuous Delivery | VM1 | Run training container (`dvc pull` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
+| 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` incl. `data/joined` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
 | 3 | Continuous Staging | VM1 | Start serving `:<sha>` against `@staging`; health + inference checks; on `main` only: `registry --from-alias staging` | Model `@production` (main only) |
 | 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; `docker compose pull/up serving-api`; health + live `/classify` check | Production API updated |
 
@@ -226,10 +226,21 @@ Steps:
    applies.
 2. Read the new version number from the training output (`STAGED_VERSION`).
 3. Compare that version with `@production`.
-4. If the new model wins and the ref is `main`, promote that exact version
+4. If the new model wins, **smoke-test** it in the serving image that workflow 4 will deploy
+   (`serving:<sha>`), on VM1 port 8081:
+   - `/health` must report exactly `STAGED_VERSION`. The container loads `@staging`, which
+     this run set; workflows 2 and 3 share its concurrency group, so they can't move it
+     meanwhile.
+   - `/classify` gets two `sandbox` flights, one with a carrier and airports the model has
+     never seen, and must return one label per flight.
+
+   The comparison scores the model with sklearn directly. So only this step catches failures
+   that appear only in serving, such as a model signature the API's requests don't match.
+   It runs on `dev` too, which never promotes.
+5. If the smoke test passes and the ref is `main`, promote that exact version
    (`registry <version>`) and dispatch workflow 4. Workflow 4 recreates `serving-api`,
-   because the API loads `@production` only at startup. When the model doesn't win,
-   `@production` isn't touched and the new version just stays `@staging`.
+   because the API loads `@production` only at startup. When the model doesn't win or the
+   smoke test fails, `@production` isn't touched and the new version just stays `@staging`.
 
 Steps run with `bash -eo pipefail` (`defaults.run.shell: bash`), so a failed training run
 fails the job even though its output is piped through `tee`. The job also fails if training
@@ -268,11 +279,26 @@ margin, while 2 000 flights bring that down to about ±0.01. The worst of ~300 a
 All thresholds are CLI flags: `--min-samples`, `--margin`, `--max-subgroup-drop` (negative
 switches the subgroup check off) and `--min-subgroup-samples`.
 
+The champion is scored in a separate `python -I` process, run outside the repository
+(`predict_isolated`), through pyfunc like the API.
+- **Why:** a registered model is a cloudpickle that refers to classes in `src`, and MLflow's
+  `code_paths` copy of `src` only wins when no other `src` is importable.
+- **What went wrong in-process:** the comparison has already imported today's `src`, so an
+  older champion was rebuilt with today's classes and failed. On the first real run, v5
+  failed with "'FlightFeatures' object has no attribute 'encoder_'".
+
 Both containers (training, comparison) run with `--memory=3g`; the job has `timeout-minutes: 60`.
 
-Known limitation: `train.py` adds the live ground truth from `data/joined/`, but workflow 5's
-checkout doesn't have it yet, because `joined.dvc` is committed only on VM1. Until it does, a
-retrain sees the same months as the champion, and the comparison keeps the champion.
+**Live data in training (workflows 2 and 5).** VM1's ingest cron commits `data/joined.dvc` only
+in VM1's own clone. So both workflows first run
+`infrastructure/vm1_tracking/scripts/fetch_joined_pointer.sh`, which copies that clone's
+**committed** pointer (`vars.VM1_REPO_DIR`) into the checkout. The training container then
+pulls exactly that version from R2 (`dvc pull data/joined`, strict) and `train.py` adds the
+live flights.
+
+Workflow 5's summary shows the number of live rows in the new model, and warns when it is 0.
+Without live data, a retrain sees the same months as the champion, and the comparison keeps the
+champion. Details in [`dvc_live.md`](dvc_live.md).
 
 ## 7. Delayed labels and data ingestion (VM2 → VM1)
 
@@ -417,6 +443,7 @@ Then `docker logs flight-delay-alert-webhook` shows it.
 | `ALERT_LOG_DIR` / `ALERT_WEBHOOK_PORT` | alert-webhook-logger | `data/alerts` locally, `/data/alerts` (volume `alerts_log`) on VM2 / `9102` |
 | `DRIFT_INTERVAL_SECONDS` / `DRIFT_WINDOW_DAYS` | `monitoring-jobs` (VM2 compose) | `900` / `7` |
 | `INFERENCE_LOG_DIR` | serving | `/app/data/inference` |
+| `INFERENCE_DATA_DIR` | VM2 compose (from `vars.INFERENCE_DATA_DIR` in workflow 4) | host folder for the API's batch logs, watched by the rotation cron; absolute in CD (default `../../serving/data/inference`) |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | training container, dvc-worker | DVC R2 credentials |
 | `IMAGE_REPOSITORY` | VM2 compose | `ghcr.io/<owner>/flight-delay-mlops/serving` |
 | `GF_SECURITY_ADMIN_USER` / `_PASSWORD` | Grafana | required |

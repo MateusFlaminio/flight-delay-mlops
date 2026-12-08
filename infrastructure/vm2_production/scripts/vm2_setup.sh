@@ -20,9 +20,10 @@ ROTATE_LOG="$HOME/rotate_inference.log"
 
 # --- 1. Data folders (inside the repo, owned by you: no sudo needed) -------
 echo "==> Creating $DATA_DIR"
-mkdir -p "$DATA_DIR/ready"
+mkdir -p "$DATA_DIR/ready" "$DATA_DIR/rotating"
 chmod 2775 "$DATA_DIR"
 chmod 755 "$DATA_DIR/ready"     # only the host user writes here (rsync deletes from it)
+chmod 755 "$DATA_DIR/rotating"  # half-rotated files, never pulled by VM1
 if [ -n "$CONTAINER_GID" ] && [ "$CONTAINER_GID" != "$(id -g)" ]; then
   sudo chgrp "$CONTAINER_GID" "$DATA_DIR"
 fi
@@ -36,28 +37,33 @@ if [ -n "$REPO_ROOT" ]; then
 fi
 
 # --- 3. Rotation script -----------------------------------------------------
-# Moves active.jsonl and active_labels.jsonl into ready/ as .tmp, waits for in-flight
-# writes to finish, then renames to .jsonl. VM1 only pulls *.jsonl, so it never takes
-# a partial batch.
+# Moves active.jsonl and active_labels.jsonl into rotating/, waits for in-flight writes
+# to finish, then moves them into ready/ as .jsonl. A file only appears in ready/ when it
+# is complete, so VM1's rsync (which deletes what it copies) can never take, and delete,
+# a half-rotated batch, whatever its filters and whenever it runs. (Before, the .tmp
+# files sat in ready/ for 5 s: an rsync at that moment removed them, and ingest never
+# read them.)
 echo "==> Writing $ROTATE_SCRIPT"
 cat > "$ROTATE_SCRIPT" <<'ROT'
 #!/usr/bin/env bash
 set -euo pipefail
 D="__DATA_DIR__"
+mkdir -p "$D/rotating" "$D/ready"
 ts=$(date +%Y%m%d_%H%M)
 moved=0
 # predictions -> batch_<ts>.jsonl, ground-truth answers -> labels_<ts>.jsonl
 for pair in "active.jsonl:batch" "active_labels.jsonl:labels"; do
   src="$D/${pair%%:*}"; prefix="${pair##*:}"
   if [ -s "$src" ]; then
-    mv "$src" "$D/ready/${prefix}_$ts.jsonl.tmp"
+    mv "$src" "$D/rotating/${prefix}_$ts.jsonl"
     moved=1
   fi
 done
 [ "$moved" -eq 1 ] || exit 0                 # nothing to rotate
 sleep 5                                      # let in-flight writes finish
-for f in "$D"/ready/*.jsonl.tmp; do
-  if [ -e "$f" ]; then mv "$f" "${f%.tmp}"; fi
+# Same filesystem: each mv is atomic, so ready/ only ever holds complete files
+for f in "$D"/rotating/*.jsonl; do
+  if [ -e "$f" ]; then mv "$f" "$D/ready/"; fi
 done
 echo "$(date -u +%FT%TZ) rotated $ts"
 ROT
