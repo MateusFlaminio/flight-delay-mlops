@@ -1,6 +1,6 @@
 outs:
-- md5: d07d20c02cbf84c0a64f5d891d62f58e.dir
-  size: 2285409
-  nfiles: 2
+- md5: 1e1825782b6093dee2695bdb613b2be0.dir
+  size: 3113144
+  nfiles: 3
   hash: md5
   path: joined
