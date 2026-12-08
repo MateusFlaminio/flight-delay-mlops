@@ -1,20 +1,25 @@
 name: 3 - MLOps Continuous Staging
 
 on:
-  workflow_run:
-    workflows: ["2 - MLOps Continuous Delivery"]
-    branches: [ main, dev ]
-    types:
-      - completed
-  workflow_dispatch:
+  workflow_dispatch: # dispatched by stage 2, or triggered manually
+    inputs:
+      sha:
+        description: Commit to test (defaults to the selected ref)
+        type: string
+      branch:
+        description: Source branch; only main is promoted (defaults to the selected ref)
+        type: string
 
 env:
   REGISTRY: ${{ vars.REGISTRY }}
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+  SOURCE_SHA: ${{ inputs.sha || github.sha }}
+  SOURCE_BRANCH: ${{ inputs.branch || github.ref_name }}
 
 permissions:
+  actions: write
   contents: read
   packages: read
 
@@ -26,13 +31,13 @@ jobs:
   stage-tests:
     name: Stage Tests
     runs-on: [self-hosted, VM1]
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.ref_name == 'main' || github.ref_name == 'dev' }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ env.SOURCE_SHA }}
 
       - name: Set lowercase image repository
         run: |
@@ -59,7 +64,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Pull serving image
-        run: docker pull "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
+        run: docker pull "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}"
 
       - name: Run serving container
         env:
@@ -73,7 +78,7 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-            "${IMAGE_REPOSITORY}:${{ github.event.workflow_run.head_sha || github.sha }}"
+            "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}"
 
       - name: Verify staging service health
         run: |
@@ -98,7 +103,7 @@ jobs:
       # Runs only after the checks above passed, and only for main: pushes to dev
       # are tested but never change which model is in production.
       - name: Promote staging model to production
-        if: ${{ (github.event.workflow_run.head_branch || github.ref_name) == 'main' }}
+        if: ${{ env.SOURCE_BRANCH == 'main' }}
         env:
           MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
           MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
@@ -107,3 +112,16 @@ jobs:
       - name: Remove serving container
         if: always()
         run: docker rm -f serving-app || true
+
+      # Chained with workflow_dispatch rather than workflow_run, so the next stage
+      # receives the commit that was actually built.
+      - name: Trigger Continuous Deployment
+        if: ${{ env.SOURCE_BRANCH == 'main' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/4_continuous_deployment.yml/dispatches" \
+            -d "{\"ref\":\"${SOURCE_BRANCH}\",\"inputs\":{\"sha\":\"${SOURCE_SHA}\"}}"

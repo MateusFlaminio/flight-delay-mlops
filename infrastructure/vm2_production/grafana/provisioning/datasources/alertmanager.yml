@@ -1,0 +1,14 @@
+apiVersion: 1
+
+# Shows the alerts Prometheus sends to Alertmanager in Grafana (Alerting > Alert rules /
+# Silences). Routing and notifications stay in Alertmanager.
+datasources:
+  - name: Alertmanager
+    type: alertmanager
+    uid: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: false
+    jsonData:
+      implementation: prometheus
+      handleGrafanaManagedAlerts: false

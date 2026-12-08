@@ -41,6 +41,9 @@ echo "    SSH OK"
 # --- 3. Cron jobs (replace previous entries cleanly, no duplicates) ----------
 echo "==> Installing cron jobs"
 SSH_OPTS="ssh -o BatchMode=yes -o ConnectTimeout=10"
+# --include/--exclude: only complete *.jsonl files. rsync deletes what it copies from VM2,
+# so it must never take a file that is still being rotated (VM2 keeps those in
+# rotating/, and an older rotation script left *.jsonl.tmp files in ready/).
 PULL_CMD="*/30 * * * * flock -n /tmp/vm1_pull.lock rsync -az --remove-source-files -e \"$SSH_OPTS\" --include='*.jsonl' --exclude='*' $VM2_USER@$VM2_IP:'$VM2_READY_DIR/' '$REPO_ROOT/staging/' >> '$REPO_ROOT/logs/pull.log' 2>&1"
 INGEST_CMD="5,35 * * * * cd '$COMPOSE_DIR' && flock -n /tmp/vm1_ingest.lock docker compose --profile jobs run --rm -T dvc-worker sh '$INGEST_SCRIPT_REL' >> '$REPO_ROOT/logs/ingest.log' 2>&1"
 

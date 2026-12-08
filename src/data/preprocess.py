@@ -11,7 +11,6 @@ DEFAULT_PROCESSED_PATH = "data/processed/flights_clean.parquet"
 
 TARGET_COLUMN = "ARR_DELAY_CLASS"
 
-EARLY = 0
 ON_TIME = 1
 MODERATE = 2
 SEVERE = 3
@@ -34,15 +33,27 @@ REQUIRED_RAW_COLUMNS = (
     "OP_UNIQUE_CARRIER",
     "ORIGIN",
     "ORIGIN_CITY_NAME",
+    "ORIGIN_STATE_ABR",
     "DEST",
     "DEST_CITY_NAME",
+    "DEST_STATE_ABR",
     "CRS_DEP_TIME",
     "DEP_DELAY_GROUP",
+    "DEP_DELAY",
     "CRS_ARR_TIME",
+    "ARR_DELAY",
     "ARR_DELAY_GROUP",
     "CANCELLED",
     "DIVERTED",
     "DISTANCE",
+)
+
+CATEGORICAL_CODE_COLUMNS = (
+    "OP_UNIQUE_CARRIER",
+    "ORIGIN",
+    "ORIGIN_STATE_ABR",
+    "DEST",
+    "DEST_STATE_ABR",
 )
 
 LABEL_SOURCE_COLUMN = "ARR_DELAY_GROUP"
@@ -74,8 +85,8 @@ def parse_flight_dates(values, errors="raise"):
     invalid = dates.isna()
     if invalid.any() and errors == "raise":
         raise ValueError(
-            f"FL_DATE has {invalid.sum():,} invalid date(s), expected YYYY-MM-DD or "
-            f"M/D/YYYY hh:mm:ss AM, e.g. {values[invalid].iloc[0]!r}"
+            f"FL_DATE has {invalid.sum():,} invalid date(s), expected YYYY-MM-DD or"
+            f" M/D/YYYY hh:mm:ss AM, e.g. {values[invalid].iloc[0]!r}"
         )
     return dates.dt.normalize()
 
@@ -101,14 +112,48 @@ def filter_valid_flights(flights):
     keep = cancelled.eq(0) & diverted.eq(0) & delay_class.notna()
 
     kept = flights.loc[keep].copy()
+    kept["FL_DATE"] = parse_flight_dates(kept["FL_DATE"], errors="raise")
     kept[TARGET_COLUMN] = delay_class[keep].to_numpy(dtype="int8")
+
+    # Normalize categorical codes (strip whitespace, uppercase, preserve missing as NaN)
+    for col in CATEGORICAL_CODE_COLUMNS:
+        if col in kept:
+            cleaned = kept[col].astype("string").str.strip().str.upper()
+            cleaned = cleaned.mask(cleaned.fillna("") == "")
+            kept[col] = cleaned.astype(object).where(cleaned.notna(), pd.NA)
+
     kept = kept.drop(columns=["CANCELLED", "DIVERTED"])
     return kept
 
 
+def sort_parquet_by_date(parquet_path, date_column="FL_DATE"):
+    """
+    Verifies if the Parquet file is sorted chronologically by `date_column`.
+    If not, sorts it stably and overwrites the file.
+    """
+    parquet_path = Path(parquet_path)
+
+    # Read only the date column first to avoid loading the whole dataset unnecessarily
+    dates = pq.read_table(parquet_path, columns=[date_column])[date_column].to_pandas()
+
+    if dates.is_monotonic_increasing:
+        print(f"Verified: {parquet_path} is already sorted by {date_column}.")
+        return
+
+    print(f"Dataset not sorted by {date_column}. Sorting Parquet file...")
+    df = pq.read_table(parquet_path).to_pandas()
+
+    # kind="mergesort" is a stable sort: preserves existing order for flights on the same date
+    df = df.sort_values(date_column, kind="mergesort").reset_index(drop=True)
+
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    pq.write_table(table, parquet_path)
+    print(f"Successfully sorted and saved {parquet_path}.")
+
+
 def preprocess_file(raw_path, output_path, chunksize=250_000):
     # Clean raw CSV into parquet in chunks
-    # Returns removed rows
+    # Returns kept rows
     output_path = Path(output_path)
 
     if output_path.suffix not in {".parquet", ".pq"}:
@@ -155,6 +200,10 @@ def preprocess_file(raw_path, output_path, chunksize=250_000):
             writer.close()
 
     print(f"\nProcessing complete. Total rows removed: {removed_count:,}")
+
+    if total_kept > 0:
+        sort_parquet_by_date(output_path)
+
     return total_kept
 
 

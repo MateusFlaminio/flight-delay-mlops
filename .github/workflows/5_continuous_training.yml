@@ -1,0 +1,263 @@
+name: 5 - MLOps Continuous Training
+
+# Retrains the model in the Docker training container, compares it with the model
+# in production and, only if it wins, promotes it and redeploys the API.
+#
+# Started only with workflow_dispatch: by hand, or by a drift / degradation alert
+# (src/monitoring/alert_webhook.py on VM2 dispatches it on `main` with
+# reason="alert: <alertnames> (<time>)"). repository_dispatch is not used because it
+# always runs on the default branch, which is `dev`, and dev can never promote.
+#
+# The champion-vs-challenger step is src/models/compare.py. Interface:
+#   python -m src.models.compare --challenger-version N --champion-alias production
+#   exit 0 = the challenger wins (promote it; also when there is no @production yet)
+#   exit 1 = keep the champion
+#   any other code = error
+# It may print a one-line reason on its last line of output; it is shown in the job summary.
+#
+# The version compared and promoted is the one this run trained (STAGED_VERSION), never
+# whatever @staging points to: another run (e.g. workflow 2 on dev) may have moved it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: Why this retraining was started
+        type: string
+        default: manual
+
+env:
+  REGISTRY: ${{ vars.REGISTRY }}
+  MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+  MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+  # Path of VM1's own clone, where the ingest cron commits data/joined.dvc
+  VM1_REPO_DIR: ${{ vars.VM1_REPO_DIR }}
+  SOURCE_SHA: ${{ github.sha }}
+  SOURCE_BRANCH: ${{ github.ref_name }}
+  RETRAIN_REASON: ${{ inputs.reason || 'manual' }}
+
+# An explicit `shell: bash` runs steps with `-eo pipefail`; the implicit default is only
+# `bash -e`, under which `docker run ... | tee log` hides a failed training run
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  actions: write
+  contents: read
+  packages: read
+
+# Same group as workflows 2 and 3: they all use the MLflow registry aliases on VM1
+concurrency:
+  group: vm1-staging
+  cancel-in-progress: false
+
+jobs:
+  retrain:
+    name: Retrain, Compare and Promote
+    runs-on: [self-hosted, VM1]
+    # Training fits twice (gate model + refit). Measured locally in a 3 GB container:
+    # ~3 min; VM1 has fewer cores, and dvc pull/repro comes first. Revisit after the
+    # first run on VM1.
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+
+      # The live data (data/joined) is versioned in VM1's own clone, not in git: copy its
+      # committed DVC pointer here, so the training container pulls that version from R2
+      - name: Fetch the live-data pointer from VM1's clone
+        run: bash infrastructure/vm1_tracking/scripts/fetch_joined_pointer.sh
+
+      - name: Set lowercase image repository
+        run: |
+          repository="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "TRAINING_IMAGE=${REGISTRY}/${repository}/training" >> "$GITHUB_ENV"
+          echo "IMAGE_REPOSITORY=${REGISTRY}/${repository}/serving" >> "$GITHUB_ENV"
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull training image
+        run: docker pull "${TRAINING_IMAGE}:${SOURCE_SHA}"
+
+      # --stage registers the new version and marks it @staging. The quality gate runs
+      # inside train.py: a model that fails it is not registered and this step fails
+      # (pipefail, see `defaults`). The step also fails if no new version was reported.
+      - name: Retrain in container and mark as staging
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.DVC_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DVC_SECRET_ACCESS_KEY }}
+        run: |
+          echo "Retraining (reason: ${RETRAIN_REASON})..."
+          # --memory: VM1 has 4 GB shared with MLflow and Postgres; if training ever
+          # needs more, it is killed instead of them (same limit as workflow 2)
+          docker run --rm \
+            --memory=3g \
+            --user "$(id -u):$(id -g)" \
+            --network host \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -e AWS_ACCESS_KEY_ID \
+            -e AWS_SECRET_ACCESS_KEY \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_EXPERIMENT_NAME \
+            -e MLFLOW_MODEL_NAME \
+            "${TRAINING_IMAGE}:${SOURCE_SHA}" --stage | tee train.log
+          # train.py prints "<model> v<N> is now @staging"; keep only N
+          staged="$(grep -oE 'v[0-9]+ is now @staging' train.log | tail -n1 | sed -E 's/^v([0-9]+).*/\1/' || true)"
+          if [ -z "$staged" ]; then
+            echo "::error::Training finished but reported no new @staging version; nothing to compare or promote."
+            exit 1
+          fi
+          echo "Trained and staged version ${staged}"
+          echo "STAGED_VERSION=${staged}" >> "$GITHUB_ENV"
+          # train.py prints "live rows in the registered model: N"; 0 means the live data
+          # (data/joined) didn't reach this run, so the comparison will find no new months
+          live="$(grep -oE 'live rows in the registered model: [0-9,]+' train.log | tail -n1 | grep -oE '[0-9,]+$' | tr -d , || true)"
+          echo "LIVE_ROWS=${live:-unknown}" >> "$GITHUB_ENV"
+          if [ "${live:-0}" = "0" ]; then
+            echo "::warning::The new model was trained without live data (data/joined): check the 'Fetch the live-data pointer' step."
+          fi
+
+      # The container's entrypoint always trains, so call python directly
+      - name: Compare the new version with @production
+        id: compare
+        run: |
+          set +e
+          docker run --rm \
+            --memory=3g \
+            --entrypoint python \
+            --user "$(id -u):$(id -g)" \
+            --network host \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_EXPERIMENT_NAME \
+            -e MLFLOW_MODEL_NAME \
+            "${TRAINING_IMAGE}:${SOURCE_SHA}" \
+            -m src.models.compare --challenger-version "${STAGED_VERSION}" --champion-alias production | tee compare.log
+          code="${PIPESTATUS[0]}"
+          set -e
+          echo "REASON_LINE=$(tail -n1 compare.log)" >> "$GITHUB_ENV"
+          case "$code" in
+            0) echo "promote=true" >> "$GITHUB_OUTPUT" ;;
+            1) echo "promote=false" >> "$GITHUB_OUTPUT"; echo "Champion kept: the new model did not win." ;;
+            *) echo "::error::compare exited with code ${code}"; exit "$code" ;;
+          esac
+
+      # Before production moves, the new version must load and answer in the API image
+      # that workflow 4 deploys (serving:<SOURCE_SHA>). The comparison scores the model
+      # with sklearn directly, so it can't catch serving-only failures (e.g. a model
+      # signature the API's requests don't match). Loaded through @staging, which this
+      # run set: workflows 2 and 3 can't move it meanwhile (same concurrency group), and
+      # /health must report STAGED_VERSION. Requests are sandbox, so monitoring ignores them.
+      - name: Smoke-test the new version in the serving image
+        id: smoke
+        if: ${{ steps.compare.outputs.promote == 'true' }}
+        env:
+          MODEL_ALIAS: staging
+        run: |
+          docker pull "${IMAGE_REPOSITORY}:${SOURCE_SHA}"
+          docker rm -f ct-serving-app 2>/dev/null || true
+          docker run -d \
+            --name ct-serving-app \
+            -p 8081:8000 \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_MODEL_NAME \
+            -e MODEL_ALIAS \
+            "${IMAGE_REPOSITORY}:${SOURCE_SHA}"
+
+          # /health returns 503 until the model is loaded; the delay-history model is
+          # bigger than the old one, so allow as long as workflow 4 does (20 x 3 s)
+          health="$(curl -fsS --retry 20 --retry-all-errors --retry-delay 3 http://localhost:8081/health)"
+          echo "${health}"
+          if ! grep -q "\"model_version\":\"${STAGED_VERSION}\"" <<< "${health}"; then
+            echo "::error::The serving container loaded a different version than v${STAGED_VERSION}."
+            exit 1
+          fi
+
+          # Two flights, the second with a carrier and airports the model has never seen
+          # (they must fall back, not fail): exactly one label per flight is expected
+          response="$(curl -fsS -X POST http://localhost:8081/classify \
+            -H "Content-Type: application/json" \
+            -d '{"request_id":"${{ github.run_id }}-${{ github.run_attempt }}-ct-smoke","mode":"sandbox","instances": [
+              {"DAY_OF_WEEK": 1, "FL_DATE": "2024-01-15", "OP_UNIQUE_CARRIER": "AA",
+               "ORIGIN": "JFK", "ORIGIN_CITY_NAME": "New York, NY", "DEST": "LAX",
+               "DEST_CITY_NAME": "Los Angeles, CA", "CRS_DEP_TIME": 800,
+               "CRS_ARR_TIME": 1100, "DISTANCE": 2475.0},
+              {"DAY_OF_WEEK": 5, "FL_DATE": "2024-06-07", "OP_UNIQUE_CARRIER": "ZZ",
+               "ORIGIN": "QQQ", "ORIGIN_CITY_NAME": "Nowhere, XX", "DEST": "WWW",
+               "DEST_CITY_NAME": "Elsewhere, YY", "CRS_DEP_TIME": 2359,
+               "CRS_ARR_TIME": 115, "DISTANCE": 300.0}
+            ]}')"
+          echo "${response}"
+          labels="$(grep -oE '"(on_time|moderate_delay|severe_delay)"' <<< "${response}" | wc -l || true)"
+          if [ "${labels}" -ne 2 ]; then
+            echo "::error::/classify returned ${labels} labels for 2 flights."
+            exit 1
+          fi
+
+      - name: Show serving logs on failure
+        if: ${{ failure() && steps.smoke.outcome == 'failure' }}
+        run: docker logs ct-serving-app || true
+
+      - name: Remove the smoke-test container
+        if: always()
+        run: docker rm -f ct-serving-app || true
+
+      # Only main may change production (same rule as workflow 3). Promotes the version
+      # trained above by number, not through the @staging alias, and only after the
+      # smoke test passed.
+      - name: Promote the new version to production
+        id: promote
+        if: ${{ steps.compare.outputs.promote == 'true' && steps.smoke.outcome == 'success' && env.SOURCE_BRANCH == 'main' }}
+        run: |
+          docker run --rm \
+            --entrypoint python \
+            --user "$(id -u):$(id -g)" \
+            --network host \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_MODEL_NAME \
+            "${TRAINING_IMAGE}:${SOURCE_SHA}" \
+            -m src.models.registry "${STAGED_VERSION}"
+
+      # Chained with workflow_dispatch like the other stages. Stage 4 recreates the API,
+      # which loads whatever @production points to.
+      - name: Trigger Continuous Deployment
+        if: ${{ steps.promote.outcome == 'success' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/4_continuous_deployment.yml/dispatches" \
+            -d "{\"ref\":\"${SOURCE_BRANCH}\",\"inputs\":{\"sha\":\"${SOURCE_SHA}\"}}"
+
+      - name: Job summary
+        if: always()
+        env:
+          COMPARE_PROMOTE: ${{ steps.compare.outputs.promote }}
+          SMOKE_TEST: ${{ steps.smoke.outcome }}
+          PROMOTED: ${{ steps.promote.outcome }}
+        run: |
+          {
+            echo "### Continuous training"
+            echo "- Trigger: \`${GITHUB_EVENT_NAME}\`, reason: ${RETRAIN_REASON}"
+            echo "- New model version: ${STAGED_VERSION:-none}"
+            echo "- Live rows used: ${LIVE_ROWS:-unknown}"
+            echo "- Challenger wins: ${COMPARE_PROMOTE:-not compared}"
+            [ -z "${REASON_LINE:-}" ] || echo "- Comparison: ${REASON_LINE}"
+            echo "- Serving smoke test: ${SMOKE_TEST:-skipped}"
+            echo "- Promoted and redeploy started: ${PROMOTED:-skipped}"
+          } >> "$GITHUB_STEP_SUMMARY"

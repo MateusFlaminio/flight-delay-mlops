@@ -7,7 +7,7 @@ name = "flight-delay-mlops"
 version = "0.1.0"
 description = "LAIA Project - End-to-End Flight Delay MLOps Pipeline"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 authors = [
     { name = "Pastel de Data" },
 ]

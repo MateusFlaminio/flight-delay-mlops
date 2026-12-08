@@ -13,6 +13,8 @@ stages:
       - src/features/build_features.py
       - src/data/preprocess.py
       - data/processed/flights_clean.parquet
+    params:
+      - features
     outs:
       - data/processed/features.parquet
       - data/processed/feature_builder.joblib

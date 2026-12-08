@@ -13,7 +13,7 @@ import json
 import math
 import os
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -324,13 +324,44 @@ def _read_jsonl_file(path: Path) -> pd.DataFrame:
     return pd.read_json(path, lines=True, dtype=False, convert_dates=False)
 
 
-def _read_table(path: str | Path) -> pd.DataFrame:
+def _log_file_date(path: Path) -> date | None:
+    """Date of a requests-YYYY-MM-DD.jsonl file, or None if the name doesn't parse."""
+    try:
+        return date.fromisoformat(path.stem.removeprefix("requests-"))
+    except ValueError:
+        return None
+
+
+def _within_window(path: Path, window_days: int, today: date) -> bool:
+    file_date = _log_file_date(path)
+    return file_date is not None and file_date > today - timedelta(days=window_days)
+
+
+def _read_table(
+    path: str | Path,
+    *,
+    window_days: int | None = None,
+    today: date | None = None,
+) -> pd.DataFrame:
+    """Read a table file or a directory of requests-*.jsonl logs.
+
+    For a directory, ``window_days`` keeps only the logs of the last N UTC days
+    (today included), so drift reflects recent traffic instead of all history.
+    """
+    if window_days is not None and window_days < 1:
+        raise ValueError("window_days must be at least one")
     table_path = Path(path)
     if table_path.is_dir():
         jsonl_files = sorted(table_path.glob("requests-*.jsonl"))
+        if window_days is not None:
+            today = today or datetime.now(UTC).date()
+            jsonl_files = [
+                f for f in jsonl_files if _within_window(f, window_days, today)
+            ]
         if not jsonl_files:
             raise ValueError(
                 f"No requests-*.jsonl files found in directory {table_path}"
+                + (f" for the last {window_days} days" if window_days else "")
             )
         frames = [df for f in jsonl_files if not (df := _read_jsonl_file(f)).empty]
         return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
@@ -374,6 +405,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Include non-live (e.g. sandbox) rows instead of filtering to mode='live'",
     )
     parser.add_argument(
+        "--window-days",
+        type=int,
+        help="With a --current directory, only read request logs of the last N UTC days",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="Write drift results atomically as CSV (default) or JSON (.json)",
@@ -414,7 +450,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.current is None:
         return
 
-    current_df = _read_table(args.current)
+    current_df = _read_table(args.current, window_days=args.window_days)
     effective_current = (
         current_df if args.include_sandbox else _filter_live_rows(current_df)
     )
