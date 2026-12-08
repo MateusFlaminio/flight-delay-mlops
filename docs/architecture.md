@@ -178,7 +178,7 @@ CSV report (`date_time_problems.csv`) if any are malformed.
 | Log | Writer | Location | Granularity | Used by |
 | --- | ------ | -------- | ----------- | ------- |
 | `requests-YYYY-MM-DD.jsonl` | `serving/request_log.py` | `REQUEST_LOG_DIR` (named volume `request_logs` on VM2) | one line per flight | drift detection, `src/monitoring/evaluation.py` |
-| `active.jsonl` | `log_inference` (background task) | `INFERENCE_LOG_DIR` (bind mount `data/inference`) | one line per batch | VM1 ingest (`join_and_stage.py`) |
+| `active.jsonl` | `log_inference` (background task) | `INFERENCE_LOG_DIR` (bind mount of `INFERENCE_DATA_DIR`, default `serving/data/inference`) | one line per batch | VM1 ingest (`join_and_stage.py`) |
 | `active_labels.jsonl` | `/labels` | `INFERENCE_LOG_DIR` | one line per label request | VM1 ingest |
 
 **Prometheus metrics:** `flight_delay_predictions_total{predicted_class,mode}`,
@@ -443,6 +443,7 @@ Then `docker logs flight-delay-alert-webhook` shows it.
 | `ALERT_LOG_DIR` / `ALERT_WEBHOOK_PORT` | alert-webhook-logger | `data/alerts` locally, `/data/alerts` (volume `alerts_log`) on VM2 / `9102` |
 | `DRIFT_INTERVAL_SECONDS` / `DRIFT_WINDOW_DAYS` | `monitoring-jobs` (VM2 compose) | `900` / `7` |
 | `INFERENCE_LOG_DIR` | serving | `/app/data/inference` |
+| `INFERENCE_DATA_DIR` | VM2 compose (from `vars.INFERENCE_DATA_DIR` in workflow 4) | host folder for the API's batch logs, watched by the rotation cron; absolute in CD (default `../../serving/data/inference`) |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | training container, dvc-worker | DVC R2 credentials |
 | `IMAGE_REPOSITORY` | VM2 compose | `ghcr.io/<owner>/flight-delay-mlops/serving` |
 | `GF_SECURITY_ADMIN_USER` / `_PASSWORD` | Grafana | required |

@@ -18,7 +18,12 @@ services:
       - INFERENCE_LOG_DIR=/app/data/inference
     volumes:
       - request_logs:/data/request_logs
-      - ../../data/inference:/app/data/inference
+      # Batch logs for VM1's live-data pipeline. Must be the host folder VM2's rotation
+      # cron watches (vm2_setup.sh). Workflow 4 sets an absolute INFERENCE_DATA_DIR: compose
+      # runs from the runner's checkout there, where a relative path would put the logs
+      # inside the checkout and `git clean -ffdx` would delete them on the next run.
+      # The default (relative to this file) is only for manual runs from VM2's clone.
+      - ${INFERENCE_DATA_DIR:-../../serving/data/inference}:/app/data/inference
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s

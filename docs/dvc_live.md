@@ -25,7 +25,7 @@ in Docker; file rotation, `rsync` and scheduling run on the host OS with cron.
 | Path | Role |
 | ---- | ---- |
 | `serving/app.py` | `/classify` and `/labels` write the batch logs (`log_inference`) |
-| `infrastructure/vm2_production/docker-compose.yml` | Mounts `<repo>/data/inference` into the API at `/app/data/inference` (`INFERENCE_LOG_DIR`) |
+| `infrastructure/vm2_production/docker-compose.yml` | Mounts `${INFERENCE_DATA_DIR}` (default `<repo>/serving/data/inference`) into the API at `/app/data/inference` (`INFERENCE_LOG_DIR`) |
 | `infrastructure/vm2_production/scripts/vm2_setup.sh` | VM2: creates the data folders (`ready/`, `rotating/`), rotation script and hourly cron |
 | `infrastructure/vm1_tracking/scripts/dvc_setup.sh` | VM1: SSH link to VM2, pull + ingest cron jobs |
 | `infrastructure/vm1_tracking/scripts/ingest.sh` | Ingest job entrypoint (join → `dvc add` → `dvc push` → local commit) |
@@ -172,26 +172,38 @@ are position-aligned; explode them to get one row per flight when building train
 **VM2** (from inside the repo):
 
 ```bash
-DATA_DIR="$(git rev-parse --show-toplevel)/data/inference" \
-  bash infrastructure/vm2_production/scripts/vm2_setup.sh
+bash infrastructure/vm2_production/scripts/vm2_setup.sh   # data in <repo>/serving/data/inference
 sudo ufw allow from <vm1_ip> to any port 22
 ```
 
-`DATA_DIR` must be the folder the compose file mounts (`<repo>/data/inference`); the
-script's default (`<repo>/serving/data/inference`) does not match it.
+**The API's batch logs** go to the host folder `INFERENCE_DATA_DIR`, mounted at
+`/app/data/inference`. It must be the folder the rotation cron watches, i.e. `vm2_setup.sh`'s
+`DATA_DIR` (default `<repo>/serving/data/inference`).
+- **Workflow 4** deploys from the runner's checkout, not from VM2's clone. So it takes
+  `INFERENCE_DATA_DIR` as an **absolute** path from the repository variable of the same name,
+  currently `/home/admin/flight-delay-mlops/serving/data/inference`.
+- **It refuses to deploy** when the path is unset, relative, inside the checkout, or has no
+  `ready/` folder.
+- **Why:** a relative path would put the logs inside the runner's checkout, where the next
+  run's `git clean -ffdx` deletes them. The rotation cron would then find nothing, and VM1
+  would silently stop receiving live data.
+- **Manual `docker compose` runs from VM2's clone** use the compose default, which is the same
+  folder.
 
 **VM1:**
 
 ```bash
 cd infrastructure/vm1_tracking
 docker compose --profile jobs build dvc-worker   # AWS_* keys in .env
-bash scripts/dvc_setup.sh <vm2_user> <vm2_ip> <repo_on_vm2>/data/inference/ready
+bash scripts/dvc_setup.sh <vm2_user> <vm2_ip> <repo_on_vm2>/serving/data/inference/ready
 ```
 
 Both scripts are idempotent and can be re-run.
 
-**GitHub** (once, repository admin): set the repository variable `VM1_REPO_DIR` to the
-absolute path of this VM1 clone. The runner's user must be able to read it, including `.git`.
+**GitHub** (once, repository admin), two repository variables:
+- `VM1_REPO_DIR`: the absolute path of the VM1 clone. The runner's user must be able to read
+  it, including `.git`.
+- `INFERENCE_DATA_DIR`: the absolute path of VM2's inference folder (see above).
 
 ---
 

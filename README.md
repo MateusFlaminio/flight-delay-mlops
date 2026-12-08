@@ -175,6 +175,7 @@ Pushes to `dev` are fully tested but never change production. Required repositor
 configuration:
 
 - **Variables:** `REGISTRY`, `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_NAME`, `MLFLOW_MODEL_NAME`, `GF_SECURITY_ADMIN_USER`
+- **Variable for the API's batch logs on VM2:** `INFERENCE_DATA_DIR`, an absolute path (currently `/home/admin/flight-delay-mlops/serving/data/inference`). Workflow 4 refuses to deploy without it (see `docs/dvc_live.md`).
 - **Variable for live training data:** `VM1_REPO_DIR`, the absolute path of VM1's own clone, where the ingest cron commits `data/joined.dvc`. Without it, workflows 2 and 5 train on the 2022–23 data only and print a warning (see `docs/dvc_live.md`).
 - **Secrets:** `DVC_ACCESS_KEY_ID`, `DVC_SECRET_ACCESS_KEY`, `GF_SECURITY_ADMIN_PASSWORD`
 - **Optional secret (alert-triggered retraining):** `RETRAIN_DISPATCH_TOKEN`, a fine-grained token for this repository with *Actions: read and write*. Workflow 4 passes it to `alert-webhook-logger` on VM2; without it, the trigger is off (see `docs/architecture.md` §6).
