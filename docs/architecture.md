@@ -279,6 +279,14 @@ margin, while 2 000 flights bring that down to about ±0.01. The worst of ~300 a
 All thresholds are CLI flags: `--min-samples`, `--margin`, `--max-subgroup-drop` (negative
 switches the subgroup check off) and `--min-subgroup-samples`.
 
+The champion is scored in a separate `python -I` process, run outside the repository
+(`predict_isolated`), through pyfunc like the API.
+- **Why:** a registered model is a cloudpickle that refers to classes in `src`, and MLflow's
+  `code_paths` copy of `src` only wins when no other `src` is importable.
+- **What went wrong in-process:** the comparison has already imported today's `src`, so an
+  older champion was rebuilt with today's classes and failed. On the first real run, v5
+  failed with "'FlightFeatures' object has no attribute 'encoder_'".
+
 Both containers (training, comparison) run with `--memory=3g`; the job has `timeout-minutes: 60`.
 
 **Live data in training (workflows 2 and 5).** VM1's ingest cron commits `data/joined.dvc` only
