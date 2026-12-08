@@ -30,7 +30,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 | Technical report | **Missing** | `docs/technical_report.md` is empty |
 | Self- and peer-assessment | Missing | Not in the repository |
 | Bonus: DVC data versioning | Done | Raw data and joined live data versioned on R2 |
-| Bonus: Continuous training | Partly | Workflow 5, the alert trigger and the champion comparison (`compare.py`) exist; live data in CI (`data/joined`) is missing |
+| Bonus: Continuous training | Partly | Workflow 5, the alert trigger and the champion comparison (`compare.py`) exist; live data reaches training in workflows 2 and 5 (needs `vars.VM1_REPO_DIR`); not yet run end to end |
 
 ---
 
@@ -62,7 +62,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 ### P1: Continuous training (bonus), partly done (3 Dec 2026)
 - Done: `5_continuous_training.yml` (retrain in the training container, compare, promote on `main`, dispatch workflow 4) and the alert trigger (`alert_webhook.py` → `workflow_dispatch` on `main`, with a cooldown; token from the `RETRAIN_DISPATCH_TOKEN` secret via workflow 4). Workflow 5 runs with `pipefail` and compares/promotes the exact version it trained. See `architecture.md` §6.
 - Done: `src/models/compare.py`, the refit-aware champion-vs-challenger comparison (pre-refit predictions of the new model vs the champion on months it never trained on). It uses a non-inferiority rule (at most 0.01 worse, ≥ 2 000 flights, subgroups ≥ 200 flights); see `architecture.md` §6.
-- Missing: retraining doesn't use the versioned `data/joined/` data yet. `ingest.sh` only commits `joined.dvc` locally on VM1, and `train.py` reads only `flights_clean.parquet`.
+- Done: retraining uses the versioned `data/joined/`. Workflows 2 and 5 copy the committed `data/joined.dvc` from VM1's clone (`fetch_joined_pointer.sh`, `vars.VM1_REPO_DIR`), and the training container pulls it strictly from R2. `train.py` adds the live flights.
 - Untested end to end: needs the PAT in VM2's `.env` and a manual run on `main`.
 
 ### P1: Evaluate rounds from `/labels` (request_id) data

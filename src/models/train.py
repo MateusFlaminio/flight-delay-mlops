@@ -521,15 +521,18 @@ def train(
             )
         else:
             final_set = recent_set
+        n_final_live = int((final_set[SOURCE_COLUMN] == "live").sum())
         mlflow.log_params(
             {
                 "refit_all_data": refit_all,
                 "final_train_months": month_range(final_set),
                 "n_final_train": len(final_set),
                 "n_final_history_extra": len(history_extra),
-                "n_final_train_live": int((final_set[SOURCE_COLUMN] == "live").sum()),
+                "n_final_train_live": n_final_live,
             }
         )
+        # Workflow 5 reads this line for its job summary (0 = no live data reached CI)
+        print(f"live rows in the registered model: {n_final_live:,}")
 
         # Save the model in MLflow and register it as a new version
         example = api_frame(X_test.head())

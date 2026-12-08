@@ -30,6 +30,8 @@ in Docker; file rotation, `rsync` and scheduling run on the host OS with cron.
 | `infrastructure/vm1_tracking/scripts/dvc_setup.sh` | VM1: SSH link to VM2, pull + ingest cron jobs |
 | `infrastructure/vm1_tracking/scripts/ingest.sh` | Ingest job entrypoint (join → `dvc add` → `dvc push` → local commit) |
 | `infrastructure/vm1_tracking/scripts/join_and_stage.py` | Join logic |
+| `infrastructure/vm1_tracking/scripts/fetch_joined_pointer.sh` | Workflows 2 and 5: copy the committed `data/joined.dvc` into the runner's checkout |
+| `training/entrypoint.sh` | Training container: `dvc pull data/joined` when the pointer is there |
 | `infrastructure/vm1_tracking/Dockerfile.dvc-worker` | Job image: Python 3.14, `dvc[s3]`, pandas, pyarrow |
 
 Folders on VM1 (repo root): `staging/` (pulled files), `data/joined/` (DVC-tracked),
@@ -67,6 +69,31 @@ Folders on VM1 (repo root): `staging/` (pulled files), `data/joined/` (DVC-track
 
 All jobs use `flock` so runs never overlap, and log to `logs/pull.log` /
 `logs/ingest.log` (VM1) and `~/rotate_inference.log` (VM2).
+
+---
+
+## How training gets the live data
+
+The pointer `data/joined.dvc` is committed only in VM1's own clone. The GitHub runner's
+checkout of workflows 2 and 5 is a different folder, so before training:
+
+1. **Copy the pointer.** `fetch_joined_pointer.sh` reads `git show HEAD:data/joined.dvc` from
+   `vars.VM1_REPO_DIR` and writes it into the checkout.
+   - It takes the **committed** pointer, not the working-tree file. `ingest.sh` commits only
+     after `dvc push` succeeded, while `dvc add` rewrites the file before the push.
+   - It uses `git -c safe.directory=…`, because the clone belongs to another user.
+   - If the variable is unset, the folder isn't a clone's root, or no pointer is committed yet,
+     it prints a warning and training uses the 2022–23 data only.
+2. **Pull the data.** The training container (`training/entrypoint.sh`) runs
+   `dvc pull data/joined` when the pointer exists, **without** `--allow-missing`. A pointer
+   whose data isn't on R2 fails the run instead of silently training without live data.
+3. **Train on it.** `train.py` adds the live flights (`src/data/live_data.py`, never sandbox
+   rows). It logs `live_data_md5` and `n_final_train_live`, and prints
+   `live rows in the registered model: N`. Workflow 5 shows N in its job summary and warns when
+   it is 0.
+
+`actions/checkout` cleans the workspace on every run, so a copied pointer never carries over
+to the next run.
 
 ---
 
@@ -125,6 +152,9 @@ bash scripts/dvc_setup.sh <vm2_user> <vm2_ip> <repo_on_vm2>/data/inference/ready
 
 Both scripts are idempotent and can be re-run.
 
+**GitHub** (once, repository admin): set the repository variable `VM1_REPO_DIR` to the
+absolute path of this VM1 clone. The runner's user must be able to read it, including `.git`.
+
 ---
 
 ## Security notes
@@ -142,8 +172,10 @@ Both scripts are idempotent and can be re-run.
 * `data/pending/` exists only on VM1's disk and is not backed up; unmatched rows are
   lost if it is deleted.
 * Predictions that never receive labels stay pending indefinitely (no expiry rule).
-* The `data/joined.dvc` commits on VM1 are local; they must be pushed or reconciled
-  with GitHub manually.
+* The `data/joined.dvc` commits on VM1 are local, and never reach GitHub. Training doesn't
+  need them there: workflows 2 and 5 copy the pointer from VM1's clone (see above). The git
+  history of which live version a model used is therefore in MLflow (`live_data_md5`), not
+  in GitHub.
 * Prediction probabilities are not stored per request; only class counts are exposed
   as Prometheus metrics.
 * A label sent for an already-joined `request_id` is ignored.

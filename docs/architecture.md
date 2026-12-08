@@ -193,7 +193,7 @@ commit (`head_sha`) the earlier one built.
 | # | Workflow | Runner | Steps | Result |
 | - | -------- | ------ | ----- | ------ |
 | 1 | Continuous Integration | GitHub-hosted | Ruff check + format check → pytest → build/push `training` and `serving` images (`:<sha>`, push skipped on PRs) | Tested images in GHCR |
-| 2 | Continuous Delivery | VM1 | Run training container (`dvc pull` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
+| 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` incl. `data/joined` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
 | 3 | Continuous Staging | VM1 | Start serving `:<sha>` against `@staging`; health + inference checks; on `main` only: `registry --from-alias staging` | Model `@production` (main only) |
 | 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; `docker compose pull/up serving-api`; health + live `/classify` check | Production API updated |
 
@@ -281,9 +281,16 @@ switches the subgroup check off) and `--min-subgroup-samples`.
 
 Both containers (training, comparison) run with `--memory=3g`; the job has `timeout-minutes: 60`.
 
-Known limitation: `train.py` adds the live ground truth from `data/joined/`, but workflow 5's
-checkout doesn't have it yet, because `joined.dvc` is committed only on VM1. Until it does, a
-retrain sees the same months as the champion, and the comparison keeps the champion.
+**Live data in training (workflows 2 and 5).** VM1's ingest cron commits `data/joined.dvc` only
+in VM1's own clone. So both workflows first run
+`infrastructure/vm1_tracking/scripts/fetch_joined_pointer.sh`, which copies that clone's
+**committed** pointer (`vars.VM1_REPO_DIR`) into the checkout. The training container then
+pulls exactly that version from R2 (`dvc pull data/joined`, strict) and `train.py` adds the
+live flights.
+
+Workflow 5's summary shows the number of live rows in the new model, and warns when it is 0.
+Without live data, a retrain sees the same months as the champion, and the comparison keeps the
+champion. Details in [`dvc_live.md`](dvc_live.md).
 
 ## 7. Delayed labels and data ingestion (VM2 → VM1)
 

@@ -152,3 +152,47 @@ def test_ct_smoke_test_payload_is_a_valid_api_request(ct):
     request = BatchInferenceRequest(**smoke_test_payload(ct))
     assert request.mode == "sandbox"
     assert len(request.instances) == 2
+
+
+DELIVERY_WORKFLOW = WORKFLOWS / "2_continuous_delivery.yml"
+FETCH_STEP = "Fetch the live-data pointer from VM1's clone"
+
+
+@pytest.mark.parametrize(
+    ("path", "training_step"),
+    [
+        (DELIVERY_WORKFLOW, "Train Model in container and Mark as Staging"),
+        (CT_WORKFLOW, "Retrain in container and mark as staging"),
+    ],
+)
+def test_training_workflows_fetch_the_live_data_pointer_first(path, training_step):
+    # Both train on the same data: workflow 3 promotes workflow 2's model with no
+    # comparison, so without it a dev -> main merge would drop the live data
+    workflow = load(path)
+    (job,) = workflow["jobs"].values()
+    order = [step["name"] for step in job["steps"]]
+    assert order.index(FETCH_STEP) < order.index(training_step)
+    fetch = steps(workflow)[FETCH_STEP]["run"]
+    assert "infrastructure/vm1_tracking/scripts/fetch_joined_pointer.sh" in fetch
+    assert workflow["env"]["VM1_REPO_DIR"] == "${{ vars.VM1_REPO_DIR }}"
+    assert (
+        ROOT / "infrastructure/vm1_tracking/scripts/fetch_joined_pointer.sh"
+    ).is_file()
+
+
+def test_training_container_pulls_the_live_data_strictly():
+    # A pointer whose data isn't on R2 must fail the run, not train without live data
+    lines = (ROOT / "training/entrypoint.sh").read_text().splitlines()
+    strict = next(i for i, line in enumerate(lines) if "dvc pull data/joined" in line)
+    general = next(i for i, line in enumerate(lines) if "dvc pull --run-cache" in line)
+    assert "--allow-missing" not in lines[strict]
+    assert strict < general
+    assert any("-f data/joined.dvc" in line for line in lines[:strict])
+
+
+def test_ct_summary_reports_the_live_rows(ct):
+    by_name = steps(ct)
+    train = by_name["Retrain in container and mark as staging"]["run"]
+    assert "live rows in the registered model" in train
+    assert "LIVE_ROWS=" in train
+    assert "Live rows used" in by_name["Job summary"]["run"]

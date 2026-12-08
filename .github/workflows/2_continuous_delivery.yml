@@ -13,6 +13,8 @@ env:
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
   MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
+  # Path of VM1's own clone, where the ingest cron commits data/joined.dvc
+  VM1_REPO_DIR: ${{ vars.VM1_REPO_DIR }}
   SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
   SOURCE_BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
 
@@ -37,6 +39,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ env.SOURCE_SHA }}
+
+      # The live data (data/joined) is versioned in VM1's own clone, not in git: copy its
+      # committed DVC pointer here, so the training container pulls that version from R2
+      - name: Fetch the live-data pointer from VM1's clone
+        run: bash infrastructure/vm1_tracking/scripts/fetch_joined_pointer.sh
 
       - name: Set lowercase image repository
         run: |

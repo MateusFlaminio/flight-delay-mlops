@@ -120,7 +120,9 @@ def test_combine_keeps_each_flight_once_and_prefers_bts(joined):
     assert list(first[TARGET_COLUMN]) == [SEVERE]
 
 
-def test_training_uses_live_rows_and_logs_the_sources(joined, tmp_path, monkeypatch):
+def test_training_uses_live_rows_and_logs_the_sources(
+    joined, tmp_path, monkeypatch, capsys
+):
     import mlflow
 
     from src.models.train import train
@@ -158,6 +160,8 @@ def test_training_uses_live_rows_and_logs_the_sources(joined, tmp_path, monkeypa
     assert run.data.tags["live_data_md5"] == live_data_version(live_files(joined))
     # The registered model was refit with the live flights among its newest rows
     assert run.data.params["n_final_train_live"] == "3"
+    # ...and says so in the line workflow 5 puts in its job summary
+    assert "live rows in the registered model: 3" in capsys.readouterr().out
 
 
 def test_a_tiny_live_test_month_grows_the_test_window(joined, tmp_path, monkeypatch):
