@@ -20,6 +20,7 @@ from src.models.registry import (
 from src.models.train import (
     CLASS_NAMES,
     INPUT_COLUMNS,
+    TEST_WINDOW_ARTIFACT,
     QualityGateError,
     check_quality_gate,
     evaluate,
@@ -72,6 +73,7 @@ def test_train_register_promote_and_load(data_path, local_mlflow):
         model_name="test_model",
         promote=True,
         params={"max_iter": 5},
+        test_months=1,
         gate=None,
     )
     assert current_production_version("test_model").version == int(version)
@@ -88,6 +90,7 @@ def test_stage_does_not_touch_production(data_path, local_mlflow):
         model_name="test_model",
         stage=True,
         params={"max_iter": 5},
+        test_months=1,
         gate=None,
     )
     client = mlflow.MlflowClient()
@@ -103,10 +106,15 @@ def test_set_staging_moves_alias(data_path, local_mlflow):
         model_name="m",
         stage=True,
         params={"max_iter": 5},
+        test_months=1,
         gate=None,
     )
     second = train(
-        data_path=data_path, model_name="m", params={"max_iter": 5}, gate=None
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
     )
 
     set_staging("m", second)
@@ -141,6 +149,7 @@ def test_failed_gate_registers_nothing(data_path, local_mlflow):
             model_name="test_model",
             promote=True,
             params={"max_iter": 5},
+            test_months=1,
             gate={"min_f1_macro": 1.01, "min_pred_share": 0.0},
         )
     client = mlflow.MlflowClient()
@@ -159,6 +168,7 @@ def test_api_serves_the_production_model_from_mlflow(
         model_name="test_model",
         promote=True,
         params={"max_iter": 5},
+        test_months=1,
         gate=None,
     )
     monkeypatch.setenv("MLFLOW_TRACKING_URI", mlflow.get_tracking_uri())
@@ -191,7 +201,11 @@ def test_api_serves_the_production_model_from_mlflow(
 
 def test_run_logs_data_provenance(data_path, local_mlflow):
     train(
-        data_path=data_path, model_name="test_model", params={"max_iter": 5}, gate=None
+        data_path=data_path,
+        model_name="test_model",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
     )
     client = mlflow.MlflowClient()
     run = client.search_runs(
@@ -201,3 +215,225 @@ def test_run_logs_data_provenance(data_path, local_mlflow):
     assert run.data.params["train_months"] == "2022-01..2022-02"
     assert run.data.params["test_months"] == "2022-03..2022-03"
     assert "data_md5" in run.data.tags
+
+
+def test_registered_model_is_refit_on_all_months(data_path, local_mlflow):
+    version = train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    assert run.data.params["refit_all_data"] == "True"
+    assert run.data.params["final_train_months"] == "2022-01..2022-03"
+    assert run.data.params["n_final_train"] == "90"
+    # Test metrics still come from the model that did not see the test month
+    assert run.data.params["n_test"] == "30"
+    model = mlflow.sklearn.load_model(f"models:/m/{version}")
+    history = model.named_steps["features"].named_transformers["history"]
+    assert history.last_month_ == 2022 * 12 + 2  # March 2022: the test month
+
+
+def test_no_refit_registers_the_tested_model(data_path, local_mlflow):
+    version = train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+        refit_all=False,
+    )
+    model = mlflow.sklearn.load_model(f"models:/m/{version}")
+    history = model.named_steps["features"].named_transformers["history"]
+    assert history.last_month_ == 2022 * 12 + 1  # February: test month left out
+
+
+def test_test_months_hold_out_the_newest_months(data_path, local_mlflow):
+    # 4 months, so 2 months are left for training (a single training month has
+    # no earlier delay history at all)
+    flights = pd.read_parquet(data_path)
+    april = flights.assign(FL_DATE=flights["FL_DATE"].str.replace("3/", "4/", n=1))
+    flights = flights[flights["FL_DATE"].str.startswith(("1/", "2/", "3/"))]
+    pd.concat([flights, april[april["FL_DATE"].str.startswith("4/")]]).to_parquet(
+        data_path
+    )
+    train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        gate=None,
+        test_months=2,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    assert run.data.params["train_months"] == "2022-01..2022-02"
+    assert run.data.params["test_months"] == "2022-03..2022-04"
+    assert run.data.params["n_test_months"] == "2"
+
+
+def test_load_training_params(tmp_path):
+    from src.models.train import TRAINING_DEFAULTS, load_training_params
+
+    assert load_training_params(tmp_path / "missing.yaml") == TRAINING_DEFAULTS
+    path = tmp_path / "params.yaml"
+    path.write_text("training:\n  test_months: 2\n")
+    assert load_training_params(path)["test_months"] == 2
+    path.write_text("training:\n  holdout: 2\n")
+    with pytest.raises(ValueError):
+        load_training_params(path)
+
+
+# --- data selection and memory-lean loading -----------------------------------
+
+
+def selection_frame():
+    """10 BTS flights (one per day of Jan 2023) + 3 live flights in Feb 2023."""
+    from src.data.live_data import SOURCE_COLUMN
+
+    dates = [f"2023-01-{day:02d}" for day in range(1, 11)] + [
+        "2023-02-01",
+        "2023-02-03",
+        "2023-02-02",
+    ]
+    return pd.DataFrame(
+        {
+            "FL_DATE": pd.to_datetime(dates),
+            SOURCE_COLUMN: ["bts"] * 10 + ["live"] * 3,
+        }
+    )
+
+
+def test_select_training_rows_takes_live_then_newest_bts():
+    from src.models.train import select_training_rows
+
+    flights = selection_frame()
+    recent, older = select_training_rows(flights, max_rows=5, history_rows=100)
+    # 3 live rows + the 2 newest BTS days (Jan 9, Jan 10)
+    assert sorted(recent) == [8, 9, 10, 11, 12]
+    # Every remaining row is older and used only for the history
+    assert sorted(older) == list(range(8))
+    assert not set(recent) & set(older)
+
+
+def test_select_training_rows_prefers_live_even_when_older():
+    from src.models.train import select_training_rows
+
+    flights = selection_frame()
+    flights.loc[10:, "FL_DATE"] = pd.Timestamp("2022-06-01")  # live but old dates
+    recent, _ = select_training_rows(flights, max_rows=4, history_rows=0)
+    assert sorted(recent) == [9, 10, 11, 12]
+
+
+def test_select_training_rows_samples_the_history_deterministically():
+    from src.models.train import select_training_rows
+
+    flights = selection_frame()
+    first = select_training_rows(flights, max_rows=3, history_rows=4, seed=1)
+    second = select_training_rows(flights, max_rows=3, history_rows=4, seed=1)
+    assert len(first[1]) == 4
+    assert list(first[1]) == list(second[1])
+    assert set(first[1]) <= set(range(10))  # never a recent (live) row
+
+
+def test_read_flights_is_lean_and_keeps_the_values(data_path):
+    from src.models.train import TEXT_COLUMNS, load_data, read_flights
+
+    lean = read_flights(data_path, [*INPUT_COLUMNS, TARGET_COLUMN])
+    plain = pd.read_parquet(data_path)
+    for column in TEXT_COLUMNS:
+        assert isinstance(lean[column].dtype, pd.CategoricalDtype)
+        assert list(lean[column].astype(str)) == list(plain[column])
+    assert lean["CRS_DEP_TIME"].dtype == "int16"
+    assert lean["DISTANCE"].dtype == "float32"
+    assert (lean["CRS_DEP_TIME"] == plain["CRS_DEP_TIME"]).all()
+
+    flights = load_data(data_path, live_dir=None)
+    assert list(flights[TARGET_COLUMN].astype(str)) == [
+        CLASS_NAMES[label] for label in plain[TARGET_COLUMN]
+    ]
+
+
+def test_signature_uses_the_api_types(data_path, local_mlflow):
+    """Training uses categories and small ints; the served model takes API types."""
+    version = train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+    )
+    info = mlflow.models.get_model_info(f"models:/m/{version}")
+    types = {spec.name: spec.type.name for spec in info.signature.inputs.inputs}
+    assert types["CRS_DEP_TIME"] == "long"
+    assert types["DISTANCE"] == "double"
+    assert types["OP_UNIQUE_CARRIER"] == "string"
+
+
+def test_classifier_learns_only_from_the_newest_rows(data_path, local_mlflow):
+    train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+        max_train_rows=30,
+        history_rows=10,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    params = run.data.params
+    # Gate model: the newest 30 training rows = February; 10 older rows (January)
+    # only feed the delay history
+    assert params["train_months"] == "2022-02..2022-02"
+    assert params["n_train"] == "30"
+    assert params["n_history_extra"] == "10"
+    assert params["history_months"] == "2022-01..2022-02"
+    # Registered model: refit, so its newest 30 rows are the test month (March)
+    assert params["final_train_months"] == "2022-03..2022-03"
+    assert params["n_final_history_extra"] == "10"
+    assert params["max_train_rows"] == "30"
+
+
+def test_run_logs_the_test_window_with_pre_refit_predictions(data_path, local_mlflow):
+    """compare.py judges the refit model by what the pre-refit model predicted."""
+    train(
+        data_path=data_path,
+        model_name="m",
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+    )
+    run = mlflow.search_runs(output_format="list")[0]
+    path = mlflow.artifacts.download_artifacts(
+        run_id=run.info.run_id, artifact_path=TEST_WINDOW_ARTIFACT
+    )
+    window = pd.read_parquet(path)
+    assert list(window.columns) == [*INPUT_COLUMNS, "y_true", "y_pred"]
+    assert len(window) == int(run.data.params["n_test"])
+    assert set(window["y_true"].astype(str)) <= set(CLASS_NAMES.values())
+    assert set(window["y_pred"].astype(str)) <= set(CLASS_NAMES.values())
+    # the test month only (March)
+    assert set(pd.to_datetime(window["FL_DATE"]).dt.month) == {3}
+
+
+def test_retrain_on_the_same_data_keeps_the_champion(
+    data_path, local_mlflow, monkeypatch, capsys
+):
+    """train.py -> compare.py: the champion was refit on the test month, so a
+    challenger trained on the same data has no new months to be judged on."""
+    from src.models import compare
+
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "m")
+    kwargs = {
+        "data_path": data_path,
+        "model_name": "m",
+        "params": {"max_iter": 5},
+        "test_months": 1,
+    }
+    train(**kwargs, gate=None, promote=True)
+    challenger = train(**kwargs, gate=None)
+
+    code = compare.main(["--challenger-version", challenger])
+
+    assert code == compare.KEEP
+    assert "after 2022-03" in capsys.readouterr().out.strip().splitlines()[-1]

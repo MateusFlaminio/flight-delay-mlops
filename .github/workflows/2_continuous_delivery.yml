@@ -63,9 +63,11 @@ jobs:
           MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
         run: |
           echo "Training model and tagging it @staging..."
-          # Using --sample-frac 0.1 for faster CI execution during the checkpoint.
-          # Remove it later to train on 100% of the data.
+          # How many rows are used comes from params.yaml -> training (the newest
+          # max_train_rows flights + a sample of older ones), sized for VM1's 4 GB.
+          # --memory: if training ever needs more, it is killed instead of MLflow/Postgres.
           docker run --rm \
+            --memory=3g \
             --user "$(id -u):$(id -g)" \
             --network host \
             -v "$GITHUB_WORKSPACE:/workspace" \
@@ -74,7 +76,7 @@ jobs:
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_EXPERIMENT_NAME \
             -e MLFLOW_MODEL_NAME \
-            "${TRAINING_IMAGE}:${{ env.SOURCE_SHA }}" --sample-frac 0.1 --stage
+            "${TRAINING_IMAGE}:${{ env.SOURCE_SHA }}" --stage
 
       - name: Pull serving image
         run: docker pull "${IMAGE_REPOSITORY}:${{ env.SOURCE_SHA }}"

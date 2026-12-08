@@ -65,6 +65,41 @@ def holdout_split(flights, test_months=1, date_column=DATE_COLUMN):
     return flights[~is_test], flights[is_test]
 
 
+def recent_holdout_split(
+    flights,
+    test_months=1,
+    min_test_rows=0,
+    min_train_months=2,
+    date_column=DATE_COLUMN,
+):
+    """
+    Like holdout_split, but the test window grows back one month at a time
+    until it holds at least `min_test_rows` flights. The newest months can be
+    live months with only a few labelled flights, and a quality gate on a few
+    hundred rows is mostly noise.
+
+    It never grows past `min_train_months` training months (the delay history
+    needs earlier months); if the minimum can't be reached it stops there.
+    Returns (train, test, n_test_months).
+    """
+    months = month_index(flights, date_column)
+    unique = np.unique(months)
+    if not 1 <= test_months < len(unique):
+        raise ValueError(
+            f"test_months must be between 1 and {len(unique) - 1} "
+            f"(data has {len(unique)} months), got {test_months}"
+        )
+    rows_per_month = pd.Series(months).value_counts().reindex(unique).to_numpy()
+    n_test = test_months
+    while (
+        rows_per_month[-n_test:].sum() < min_test_rows
+        and len(unique) - (n_test + 1) >= min_train_months
+    ):
+        n_test += 1
+    is_test = months >= unique[-n_test]
+    return flights[~is_test], flights[is_test], n_test
+
+
 class MonthlySplit:
     """
     Expanding-window cross-validation by calendar month

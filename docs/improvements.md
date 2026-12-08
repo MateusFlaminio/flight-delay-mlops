@@ -30,7 +30,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 | Technical report | **Missing** | `docs/technical_report.md` is empty |
 | Self- and peer-assessment | Missing | Not in the repository |
 | Bonus: DVC data versioning | Done | Raw data and joined live data versioned on R2 |
-| Bonus: Continuous training | Partly | Workflow 5 and the alert trigger exist; the champion comparison (`compare.py`) is missing |
+| Bonus: Continuous training | Partly | Workflow 5, the alert trigger and the champion comparison (`compare.py`) exist; live data in CI (`data/joined`) is missing |
 
 ---
 
@@ -61,7 +61,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 
 ### P1: Continuous training (bonus), partly done (3 Dec 2026)
 - Done: `5_continuous_training.yml` (retrain in the training container, compare, promote on `main`, dispatch workflow 4) and the alert trigger (`alert_webhook.py` → `workflow_dispatch` on `main`, with a cooldown; token from the `RETRAIN_DISPATCH_TOKEN` secret via workflow 4). Workflow 5 runs with `pipefail` and compares/promotes the exact version it trained. See `architecture.md` §6.
-- Missing: `src/models/compare.py`, the champion-vs-challenger comparison on the newest labelled data (week 6, José). The workflow fails with a clear message until it exists.
+- Done: `src/models/compare.py`, the refit-aware champion-vs-challenger comparison (pre-refit predictions of the new model vs the champion on months it never trained on). It uses a non-inferiority rule (at most 0.01 worse, ≥ 2 000 flights, subgroups ≥ 200 flights); see `architecture.md` §6.
 - Missing: retraining doesn't use the versioned `data/joined/` data yet. `ingest.sh` only commits `joined.dvc` locally on VM1, and `train.py` reads only `flights_clean.parquet`.
 - Untested end to end: needs the PAT in VM2's `.env` and a manual run on `main`.
 
@@ -87,7 +87,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 
 | Pri | Issue | Evidence | Suggested fix |
 | --- | ----- | -------- | ------------- |
-| P0 | Training in CD uses only 10 % of the data | `2_continuous_delivery.yml` passes `--sample-frac 0.1`, and its comment says to remove it after the checkpoint | Remove it, or make it a workflow input |
+| ~~P0~~ Done (6 Dec 2026) | Training in CD used only a random 10 % of the data | `2_continuous_delivery.yml` passed `--sample-frac 0.1` | Replaced by a memory budget in `params.yaml → training` (newest `max_train_rows` flights, live first, plus `history_rows` older flights for the delay history), with `--memory=3g` on the training container. Full data does not fit in VM1's 4 GB (≈11 GB); the measured F1 is the same. Workflow 5 (PR #28) still needs `--memory=3g` once both are merged |
 | P1 | VM2 inference data path mismatch | Compose mounts `../../data/inference`, but `vm2_setup.sh` defaults `DATA_DIR` to `serving/data/inference` and the `dvc_setup.sh` example uses the same wrong path | Align on `data/inference` (or a single absolute host path) |
 | P1 | Uncommitted VM2 compose change adds an external `mlflow_shared` network to Grafana | `infrastructure/vm2_production/docker-compose.yml` (working tree) | MLflow runs on VM1, another host, so this network probably isn't needed. `docker compose up` fails if the network doesn't exist. Confirm the intent before committing |
 | P1 | `/labels` has no authentication | `serving/app.py` `receive_labels` | Add an API key header check (env var). Bad labels end up in versioned and training data |
