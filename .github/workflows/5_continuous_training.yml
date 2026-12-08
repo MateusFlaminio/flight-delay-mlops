@@ -57,7 +57,7 @@ jobs:
     runs-on: [self-hosted, VM1]
     # Training fits twice (gate model + refit). Measured locally in a 3 GB container:
     # ~3 min; VM1 has fewer cores, and dvc pull/repro comes first. Revisit after the
-    # first run on VM1 (T3.6).
+    # first run on VM1.
     timeout-minutes: 60
 
     steps:

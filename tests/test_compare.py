@@ -1,4 +1,4 @@
-"""src/models/compare.py: champion vs challenger with the refit-aware rule (D6)."""
+"""src/models/compare.py: champion vs challenger with the refit-aware rule."""
 
 from pathlib import Path
 
@@ -79,9 +79,25 @@ def register(client, months, window=None, model=None):
     return str(info.registered_model_version)
 
 
-def run_main(version, capsys):
-    code = cmp.main(["--challenger-version", version])
+# The fixtures are small, so the MLflow tests lower the sample minimums;
+# the defaults have their own tests below.
+SMALL = ["--min-samples", "100", "--min-subgroup-samples", "30"]
+
+
+def run_main(version, capsys, args=SMALL):
+    code = cmp.main(["--challenger-version", version, *args])
     return code, capsys.readouterr().out.strip().splitlines()[-1]
+
+
+def unseen_end():
+    """A champion trained up to 2023-09: every month of flights() is new to it."""
+    return 2023 * 12 + 8
+
+
+def with_wrong(truth, wrong):
+    """`truth` with the rows in the boolean mask `wrong` shifted to another class."""
+    shifted = np.array([LABELS[(LABELS.index(t) + 1) % 3] for t in truth])
+    return np.where(wrong, shifted, truth)
 
 
 def test_challenger_wins_on_months_the_champion_never_saw(local_mlflow, capsys):
@@ -101,11 +117,12 @@ def test_challenger_wins_on_months_the_champion_never_saw(local_mlflow, capsys):
     assert tags["compare_n_samples"] == "120"
 
 
-def test_champion_is_kept_when_the_challenger_is_not_better(local_mlflow, capsys):
+def test_champion_is_kept_when_the_challenger_is_worse(local_mlflow, capsys):
     champion = register(local_mlflow, "2023-06..2023-09")
     local_mlflow.set_registered_model_alias(NAME, PRODUCTION_ALIAS, champion)
     window = flights()
-    window["y_pred"] = "on_time"  # exactly what the constant champion predicts
+    # every prediction wrong: macro-F1 0, below the constant champion's
+    window["y_pred"] = with_wrong(window["y_true"].to_numpy(), True)
     challenger = register(local_mlflow, "2023-09..2023-12", window=window)
 
     code, reason = run_main(challenger, capsys)
@@ -199,12 +216,18 @@ def test_worst_subgroup_drop_keeps_the_champion():
     window["y_pred"] = np.where(is_ua & (row % 2 == 0), "on_time", truth)
     end = 2023 * 12 + 8  # champion trained up to 2023-09
 
-    decision = cmp.decide(window, lambda X: champion_pred[X.index], end)
+    small = {"min_samples": 100, "min_subgroup_samples": 30}
+
+    decision = cmp.decide(window, lambda X: champion_pred[X.index], end, **small)
     assert decision.code == cmp.KEEP
     assert "worst airline" in decision.reason
 
     without_guard = cmp.decide(
-        window, lambda X: champion_pred[X.index], end, max_subgroup_drop=None
+        window,
+        lambda X: champion_pred[X.index],
+        end,
+        max_subgroup_drop=None,
+        **small,
     )
     assert without_guard.code == cmp.WIN
 
@@ -217,3 +240,48 @@ def test_newest_trained_month_reads_any_month_param():
     old = {"train_months": "2022-01..2023-11", "test_months": "2023-12"}
     assert cmp.newest_trained_month(old) == 2023 * 12 + 11
     assert cmp.newest_trained_month({}) is None
+
+
+def test_slightly_worse_challenger_still_wins_by_default():
+    """Non-inferiority: the pre-refit challenger may be up to 0.01 worse."""
+    window = flights(per_month=1000)
+    truth = window["y_true"].to_numpy()
+    row = np.arange(len(window))
+    perfect = lambda X: truth[X.index]
+
+    window["y_pred"] = with_wrong(truth, row % 200 == 0)  # ~0.005 worse
+    decision = cmp.decide(window, perfect, unseen_end())
+    assert decision.code == cmp.WIN, decision.reason
+
+    window["y_pred"] = with_wrong(truth, row % 20 == 0)  # ~0.05 worse
+    decision = cmp.decide(window, perfect, unseen_end())
+    assert decision.code == cmp.KEEP
+    assert "margin -0.01" in decision.reason
+
+    # the old superiority rule would have kept the champion
+    window["y_pred"] = with_wrong(truth, row % 200 == 0)
+    strict = cmp.decide(window, perfect, unseen_end(), margin=0.01)
+    assert strict.code == cmp.KEEP
+
+
+def test_default_minimum_is_2000_flights():
+    window = flights(per_month=600)  # 1800 flights
+    decision = cmp.decide(window, lambda X: np.full(len(X), "on_time"), unseen_end())
+    assert decision.code == cmp.KEEP
+    assert "only 1800 test flights" in decision.reason
+    assert "need 2000" in decision.reason
+
+
+def test_small_subgroups_are_ignored_by_the_subgroup_check():
+    """A bad score on an airline with < 200 flights is noise, not a veto."""
+    window = flights(per_month=1000)
+    window.loc[:149, "OP_UNIQUE_CARRIER"] = "UA"  # 150 UA flights, the rest AA
+    truth = window["y_true"].to_numpy()
+    row = np.arange(len(window))
+    window["y_pred"] = with_wrong(truth, (row < 150) & (row % 10 == 0))
+    perfect = lambda X: truth[X.index]
+
+    assert cmp.decide(window, perfect, unseen_end()).code == cmp.WIN
+    vetoed = cmp.decide(window, perfect, unseen_end(), min_subgroup_samples=100)
+    assert vetoed.code == cmp.KEEP
+    assert "worst airline" in vetoed.reason

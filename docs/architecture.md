@@ -203,7 +203,7 @@ the same VM. `dev` exercises stages 1–3 without touching production.
 ### Continuous training (workflow 5)
 
 `5_continuous_training.yml` retrains the model and replaces production only if the new
-model is better. It runs on VM1, in the `training` image, and starts in two ways:
+model is not worse on months production never saw (see the rule below). It runs on VM1, in the `training` image, and starts in two ways:
 
 - by hand (`workflow_dispatch`, with a `reason` input);
 - from an alert: when `FeatureDriftDetected`, `ModelF1DropVsReference` or `SubgroupF1Gap`
@@ -249,15 +249,30 @@ so it can't be scored on them fairly. Instead:
 - **Champion:** scored on the same flights, but only in months **after its `final_train_months`**
   (older runs: their `train_months` / `test_months`). Both models are scored on exactly those
   flights.
-- **Win:** at least 100 such flights, macro-F1 at least **0.01** higher, and the worst airline /
-  origin subgroup macro-F1 (≥ 30 flights) no more than **0.02** lower than the champion's.
-  Otherwise, including "no new months" (a retrain on the same data), the champion is kept.
+- **Win:** at least **2 000** such flights, macro-F1 **no more than 0.01 lower** than the
+  champion's (`--margin -0.01`), and the worst airline / origin subgroup macro-F1 (groups with
+  ≥ 200 flights) no more than **0.02** lower than the champion's. Otherwise, including "no new
+  months" (a retrain on the same data), the champion is kept.
+
+The rule is **non-inferiority**, not "must be better". The pre-refit model never saw the test
+window, which is the newest months. After a new round, it has learned from *less* recent data
+than the champion: for example, up to 2023-10 against the champion's 2023-12, when judged on
+the round's flights. A strict "+0.01" would then almost never let a retrain through. The gain
+expected from retraining comes from the refit on those newest months, and no later labelled
+data exists to measure it yet. So the comparison only guards against a model that is worse.
+
+The minimums come from noise. Macro-F1 on 100 flights varies by about ±0.05, larger than the
+margin, while 2 000 flights bring that down to about ±0.01. The worst of ~300 airports with
+30 flights each would veto at random.
+
+All thresholds are CLI flags: `--min-samples`, `--margin`, `--max-subgroup-drop` (negative
+switches the subgroup check off) and `--min-subgroup-samples`.
 
 Both containers (training, comparison) run with `--memory=3g`; the job has `timeout-minutes: 60`.
 
-Known limitation: training still reads only `flights_clean.parquet` with a fixed seed, so a retraining
-without new data gives the same model and the comparison keeps the champion. Retraining on the live
-ground truth needs `data/joined/` to be pushed to the DVC remote and used by `train.py`.
+Known limitation: `train.py` adds the live ground truth from `data/joined/`, but workflow 5's
+checkout doesn't have it yet, because `joined.dvc` is committed only on VM1. Until it does, a
+retrain sees the same months as the champion, and the comparison keeps the champion.
 
 ## 7. Delayed labels and data ingestion (VM2 → VM1)
 

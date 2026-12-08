@@ -7,9 +7,9 @@ Exit code: 0 = the challenger wins (also when there is no champion yet),
 1 = keep the champion, anything else = error. The last line printed is a
 one-line reason (workflow 5 shows it in the job summary).
 
-The rule (D6 in CT_TASKS.md), built around train.py's refit: the registered
-challenger was refit on every month, its test months included, so it can't be
-scored on any labelled data fairly. Instead:
+The rule is built around train.py's refit: the registered challenger was refit
+on every month, its test months included, so it can't be scored on any
+labelled data fairly. Instead:
 
 1. The challenger is judged by the predictions its pre-refit model made on the
    test window (train.py logs them as TEST_WINDOW_ARTIFACT).
@@ -17,10 +17,18 @@ scored on any labelled data fairly. Instead:
    the newest month it was trained on (its `final_train_months`). Both models
    are scored on exactly those flights, so the comparison is like for like.
 3. The challenger wins if there are at least --min-samples such flights, its
-   macro-F1 is at least --margin higher, and its worst airline / origin
-   subgroup macro-F1 is not more than --max-subgroup-drop below the champion's.
+   macro-F1 is at least champion + --margin, and its worst airline / origin
+   subgroup macro-F1 (groups with >= --min-subgroup-samples flights) is not
+   more than --max-subgroup-drop below the champion's.
 4. No months the champion hasn't seen (e.g. a retrain on the same data), or
    too few flights -> keep the champion.
+
+The default margin is negative (non-inferiority): the challenger only has to
+be no more than 0.01 worse. Its pre-refit model never saw the test window (the
+newest months), so after a new round it has learned from *less* recent data
+than the champion and can rarely be strictly better. What retraining adds is
+the refit on those newest months, and there is no later labelled data to score
+that yet. The check guards against a worse model, not for a proven gain.
 
 The decision is also saved as tags on the challenger version (compare_*).
 """
@@ -59,9 +67,15 @@ from src.monitoring.evaluation import (
 )
 
 WIN, KEEP, ERROR = 0, 1, 2
-DEFAULT_MIN_SAMPLES = 100
-DEFAULT_MARGIN = 0.01
+# Macro-F1 on 100 flights moves by about +-0.05 between samples, far more than
+# the margin; 2000 brings that down to about +-0.01.
+DEFAULT_MIN_SAMPLES = 2000
+# Non-inferiority: the challenger may be at most 0.01 worse (see the docstring).
+DEFAULT_MARGIN = -0.01
 DEFAULT_MAX_SUBGROUP_DROP = 0.02
+# The worst subgroup over ~300 airports with only 30 flights each (the
+# monitoring minimum) is mostly noise and would veto at random.
+DEFAULT_MIN_SUBGROUP_SAMPLES = 200
 # Run params that name the months a model learned from, newest last
 # ("YYYY-MM..YYYY-MM"). final_train_months is the refit's; older runs only
 # have train_months / test_months, so the newest month of any of them counts.
@@ -102,14 +116,15 @@ def predict(model, flights, chunk_rows=PREDICT_CHUNK_ROWS):
     return np.concatenate(parts).astype(str) if parts else np.array([], dtype=str)
 
 
-def worst_subgroup_f1(flights, y_pred):
-    """Lowest subgroup macro-F1 per group type (airline, origin)."""
+def worst_subgroup_f1(flights, y_pred, min_samples=DEFAULT_MIN_SUBGROUP_SAMPLES):
+    """Lowest subgroup macro-F1 per group type (airline, origin), among groups
+    with at least `min_samples` flights."""
     joined = flights[list(SUBGROUP_COLUMNS.values())].astype(str)
     joined = joined.assign(
         y_true=flights["y_true"].astype(str).to_numpy(), y_pred=y_pred
     )
     worst = {}
-    for record in compute_subgroup_metrics(joined):
+    for record in compute_subgroup_metrics(joined, min_samples=min_samples):
         score = record["f1_macro"]
         if math.isnan(score):
             continue
@@ -125,6 +140,7 @@ def decide(
     min_samples=DEFAULT_MIN_SAMPLES,
     margin=DEFAULT_MARGIN,
     max_subgroup_drop=DEFAULT_MAX_SUBGROUP_DROP,
+    min_subgroup_samples=DEFAULT_MIN_SUBGROUP_SAMPLES,
 ):
     """
     The comparison itself, without MLflow. `window` is the test-window frame,
@@ -162,8 +178,10 @@ def decide(
         return Decision(KEEP, f"keep the champion: {scores} (margin {margin})", tags)
 
     if max_subgroup_drop is not None:
-        challenger_worst = worst_subgroup_f1(unseen, challenger_pred)
-        champion_worst = worst_subgroup_f1(unseen, champion_pred)
+        challenger_worst = worst_subgroup_f1(
+            unseen, challenger_pred, min_subgroup_samples
+        )
+        champion_worst = worst_subgroup_f1(unseen, champion_pred, min_subgroup_samples)
         for group_type, champion_score in champion_worst.items():
             challenger_score = challenger_worst.get(group_type)
             if challenger_score is None:
@@ -236,12 +254,24 @@ def main(argv=None):
     parser.add_argument("--challenger-version", required=True)
     parser.add_argument("--champion-alias", default=PRODUCTION_ALIAS)
     parser.add_argument("--min-samples", type=int, default=DEFAULT_MIN_SAMPLES)
-    parser.add_argument("--margin", type=float, default=DEFAULT_MARGIN)
+    parser.add_argument(
+        "--margin",
+        type=float,
+        default=DEFAULT_MARGIN,
+        help="the challenger needs macro-F1 >= champion + margin "
+        "(negative = non-inferiority)",
+    )
     parser.add_argument(
         "--max-subgroup-drop",
         type=float,
         default=DEFAULT_MAX_SUBGROUP_DROP,
         help="negative = no subgroup check",
+    )
+    parser.add_argument(
+        "--min-subgroup-samples",
+        type=int,
+        default=DEFAULT_MIN_SUBGROUP_SAMPLES,
+        help="smallest airline / airport group the subgroup check looks at",
     )
     args = parser.parse_args(argv)
     try:
@@ -253,6 +283,7 @@ def main(argv=None):
             max_subgroup_drop=None
             if args.max_subgroup_drop < 0
             else args.max_subgroup_drop,
+            min_subgroup_samples=args.min_subgroup_samples,
         )
     except Exception as error:  # noqa: BLE001 - any failure is exit 2, never a promotion
         print(f"comparison failed: {type(error).__name__}: {error}")

@@ -61,7 +61,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 
 ### P1: Continuous training (bonus), partly done (3 Dec 2026)
 - Done: `5_continuous_training.yml` (retrain in the training container, compare, promote on `main`, dispatch workflow 4) and the alert trigger (`alert_webhook.py` → `workflow_dispatch` on `main`, with a cooldown; token from the `RETRAIN_DISPATCH_TOKEN` secret via workflow 4). Workflow 5 runs with `pipefail` and compares/promotes the exact version it trained. See `architecture.md` §6.
-- Done: `src/models/compare.py`, the refit-aware champion-vs-challenger comparison (pre-refit predictions of the new model vs the champion on months it never trained on; see `architecture.md` §6).
+- Done: `src/models/compare.py`, the refit-aware champion-vs-challenger comparison (pre-refit predictions of the new model vs the champion on months it never trained on). It uses a non-inferiority rule (at most 0.01 worse, ≥ 2 000 flights, subgroups ≥ 200 flights); see `architecture.md` §6.
 - Missing: retraining doesn't use the versioned `data/joined/` data yet. `ingest.sh` only commits `joined.dvc` locally on VM1, and `train.py` reads only `flights_clean.parquet`.
 - Untested end to end: needs the PAT in VM2's `.env` and a manual run on `main`.
 
