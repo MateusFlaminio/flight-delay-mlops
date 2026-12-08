@@ -189,12 +189,12 @@ configuration:
 ```bash
 cd infrastructure/vm1_tracking
 cp .env.example .env              # set a strong POSTGRES_PASSWORD and the DVC keys
-docker compose up -d --build      # postgres + mlflow on port 5000
+docker compose up -d --build      # postgres + mlflow on host port ${MLFLOW_PORT:-5000} (5001 on VM1)
 docker compose --profile jobs build dvc-worker
-curl http://localhost:5000/version
+curl http://localhost:5001/version
 ```
 
-Clients use `MLFLOW_TRACKING_URI=http://<VM1_IP>:5000`. To pull inference logs from VM2
+Clients use `MLFLOW_TRACKING_URI=http://<VM1_IP>:<MLFLOW_PORT>` (currently `http://10.17.0.164:5001`). To pull inference logs from VM2
 and version joined data with DVC, run `bash scripts/dvc_setup.sh <vm2_user> <vm2_ip> <vm2_ready_dir>`
 (sets up SSH and the cron jobs; see [`docs/dvc_live.md`](docs/dvc_live.md)).
 
@@ -204,11 +204,19 @@ and version joined data with DVC, run `bash scripts/dvc_setup.sh <vm2_user> <vm2
 cd infrastructure/vm2_production
 cp .env.example .env              # VM1 address, image repository, Grafana admin password
 docker compose up -d
-bash scripts/vm2_setup.sh         # one-time: inference log folder + hourly rotation cron
+bash scripts/vm2_setup.sh         # one-time: inference log folder + rotation cron
 ```
 
-The CD workflow redeploys only `serving-api`. Ports: API `8080`, Prometheus `9090`,
-Grafana `3000` (dashboards are provisioned from `grafana/provisioning/`).
+Workflow 4 redeploys the whole stack from the runner's checkout:
+- the containers: API, `monitoring-jobs`, exporter, alert webhook, Alertmanager, Prometheus and Grafana;
+- with the env taken from the repository variables and secrets (VM2's `.env` is only for manual runs).
+
+Ports: API `8080`, Prometheus `9090`, Alertmanager `9093`, Grafana `3000` (dashboards are provisioned from
+`grafana/provisioning/`).
+
+**One-time after the first deploy:** copy the drift reference sample into the `monitoring_data` volume
+(`docs/architecture.md` §8). Hosts, crons, checks and manual steps are in
+[`docs/operations.md`](docs/operations.md).
 
 ---
 
@@ -216,6 +224,7 @@ Grafana `3000` (dashboards are provisioned from `grafana/provisioning/`).
 
 - [Project statement](docs/project_statement.md) - assignment and grading
 - [Architecture](docs/architecture.md) - components, data flow, CI/CD, monitoring
+- [Operations runbook](docs/operations.md) - VMs, crons, checks, manual steps, disk, incident log
 - [Improvements backlog](docs/improvements.md) - known gaps, bugs and next steps
 - [API reference](docs/api_reference.md) - request log format
 - [Live inference data tracking](docs/dvc_live.md) - VM2 → VM1 log ingestion with DVC
