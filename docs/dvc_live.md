@@ -26,7 +26,7 @@ in Docker; file rotation, `rsync` and scheduling run on the host OS with cron.
 | ---- | ---- |
 | `serving/app.py` | `/classify` and `/labels` write the batch logs (`log_inference`) |
 | `infrastructure/vm2_production/docker-compose.yml` | Mounts `<repo>/data/inference` into the API at `/app/data/inference` (`INFERENCE_LOG_DIR`) |
-| `infrastructure/vm2_production/scripts/vm2_setup.sh` | VM2: creates the data folders, rotation script and hourly cron |
+| `infrastructure/vm2_production/scripts/vm2_setup.sh` | VM2: creates the data folders (`ready/`, `rotating/`), rotation script and hourly cron |
 | `infrastructure/vm1_tracking/scripts/dvc_setup.sh` | VM1: SSH link to VM2, pull + ingest cron jobs |
 | `infrastructure/vm1_tracking/scripts/ingest.sh` | Ingest job entrypoint (join → `dvc add` → `dvc push` → local commit) |
 | `infrastructure/vm1_tracking/scripts/join_and_stage.py` | Join logic |
@@ -48,10 +48,16 @@ Folders on VM1 (repo root): `staging/` (pulled files), `data/joined/` (DVC-track
    `active_labels.jsonl`. If the write fails the endpoint returns 500 so the sender
    retries. Labels can arrive hours or days later and in any order.
 3. **Rotate (VM2 host cron, every hour at :00).** Each non-empty active file is moved
-   to `ready/batch_<ts>.jsonl` or `ready/labels_<ts>.jsonl`, first as `.tmp` and
-   renamed after 5 s, so VM1 never pulls a half-written file.
+   into `rotating/`. After 5 s, so that in-flight writes finish, it is moved to
+   `ready/batch_<ts>.jsonl` or `ready/labels_<ts>.jsonl`. A file only appears in `ready/`
+   once it is complete.
+   - This matters because VM1's rsync **deletes** what it copies.
+   - The older rotation script kept the half-rotated files in `ready/` as `.tmp`. A pull
+     during those 5 s took them, VM2 lost them, and ingest (which reads only `*.jsonl`)
+     never joined them.
 4. **Pull (VM1 host cron, every 30 min).** `rsync --remove-source-files` copies only
-   `*.jsonl` from VM2's `ready/` into `staging/` over SSH (VM1 → VM2 only).
+   `*.jsonl` (`--include='*.jsonl' --exclude='*'`) from VM2's `ready/` into `staging/` over
+   SSH (VM1 → VM2 only).
 5. **Join and version (VM1 host cron at :05 and :35).** Runs
    `docker compose --profile jobs run --rm dvc-worker sh infrastructure/vm1_tracking/scripts/ingest.sh`:
    1. Load new `staging/*.jsonl` plus anything still pending.
@@ -64,11 +70,43 @@ Folders on VM1 (repo root): `staging/` (pulled files), `data/joined/` (DVC-track
       `data/sandbox/sandbox_<ts>.parquet`.
    6. Keep unmatched rows in `data/pending/predictions.parquet` / `labels.parquet`.
    7. Delete the processed staging files.
-   8. `dvc add data/joined`, `dvc push`, and commit `data/joined.dvc` to Git
-      **locally** as `vm1-ingest` (not pushed).
+   8. `dvc add data/joined`, `dvc push`, and commit `data/joined.dvc` to Git as
+      `vm1-ingest`, in VM1's clone.
+6. **Publish the pointer history (VM1 host cron).** VM1's clone is on the branch
+   **`vm1-data`**, and a cron job runs `git push origin vm1-data` after ingest.
+   - Every live-data version is recorded on GitHub (`origin/vm1-data`) without commits to
+     `main` or `dev`, and without local commits that diverge from them.
+   - Don't switch VM1's clone to `main`. To update VM1's code, merge `main` into `vm1-data`
+     there.
+   - This push job is not installed by `dvc_setup.sh` (see "What runs on the VMs").
 
-All jobs use `flock` so runs never overlap, and log to `logs/pull.log` /
-`logs/ingest.log` (VM1) and `~/rotate_inference.log` (VM2).
+The jobs that `dvc_setup.sh` / `vm2_setup.sh` install use `flock`, so runs never overlap.
+They log to `logs/pull.log` / `logs/ingest.log` (VM1) and `~/rotate_inference.log` (VM2).
+
+### What runs on the VMs (checked 8 Dec 2026)
+
+The crontabs on the VMs were edited by hand and differ from what the setup scripts
+install:
+
+| VM | Job | Setup script | Actually installed |
+| -- | --- | ------------ | ------------------ |
+| VM2 | rotate | hourly at :00, with `flock` | every 5 min, no `flock` |
+| VM1 | pull (`rsync`) | every 30 min, `*.jsonl` only | daily at 00:05, `logs/transfer.log` |
+| VM1 | ingest | :05 and :35 | daily at 00:10 |
+| VM1 | `git push origin vm1-data` | not installed | daily at 00:20, `logs/gitpush.log` |
+
+**Two consequences:**
+- **Live data reaches `data/joined/` (and training) once a day,** shortly after midnight.
+- **One batch was lost every night until the rotation fix.** The hand-made pull had no
+  `*.jsonl` filter and runs at 00:05, the same minute as a rotation, so it copied and deleted
+  that rotation's `.tmp` files (seen in `logs/transfer.log` on 6–8 Dec).
+
+  To apply the fix:
+  - on VM2, regenerate `~/rotate_inference.sh` from `vm2_setup.sh`;
+  - on VM1, add `--include='*.jsonl' --exclude='*'` to the pull, or move it off a 5-minute
+    boundary.
+  - Re-running `vm2_setup.sh` also adds its hourly cron line, so remove any duplicate
+    rotation entry afterwards.
 
 ---
 
@@ -172,10 +210,10 @@ absolute path of this VM1 clone. The runner's user must be able to read it, incl
 * `data/pending/` exists only on VM1's disk and is not backed up; unmatched rows are
   lost if it is deleted.
 * Predictions that never receive labels stay pending indefinitely (no expiry rule).
-* The `data/joined.dvc` commits on VM1 are local, and never reach GitHub. Training doesn't
-  need them there: workflows 2 and 5 copy the pointer from VM1's clone (see above). The git
-  history of which live version a model used is therefore in MLflow (`live_data_md5`), not
-  in GitHub.
+* The `data/joined.dvc` commits reach GitHub only through the daily `vm1-data` push, and
+  never reach `main` / `dev`. Training doesn't need them there: workflows 2 and 5 copy the
+  committed pointer from VM1's clone (see above), which is newer than the last push. Which
+  live version a model used is in MLflow (`live_data_md5`).
 * Prediction probabilities are not stored per request; only class counts are exposed
   as Prometheus metrics.
 * A label sent for an already-joined `request_id` is ignored.

@@ -196,3 +196,15 @@ def test_ct_summary_reports_the_live_rows(ct):
     assert "live rows in the registered model" in train
     assert "LIVE_ROWS=" in train
     assert "Live rows used" in by_name["Job summary"]["run"]
+
+
+def test_no_workflow_sends_live_traffic():
+    # A test request in mode "live" enters drift / performance monitoring and the
+    # live data VM1 ingests (and training uses); every check must be sandbox
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        assert '"mode":"live"' not in path.read_text().replace(" ", ""), path.name
+        for job in load(path)["jobs"].values():
+            for step in job["steps"]:
+                run = step.get("run", "")
+                if "curl" in run and "/classify" in run:
+                    assert '"mode":"sandbox"' in run, (path.name, step["name"])
