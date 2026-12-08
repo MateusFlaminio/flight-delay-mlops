@@ -334,11 +334,16 @@ def api_frame(X):
     The column types the API sends (strings, int64, float64), for the logged
     signature and input example: categories and small types are a training-time
     memory detail, and the served model's signature must accept API requests.
+    Dates become "YYYY-MM-DD" strings: preprocess.py stores FL_DATE as a
+    datetime, but the API sends a string, and a datetime signature makes
+    MLflow reject every request.
     """
     X = X.copy()
     for column in X.columns:
         dtype = X[column].dtype
-        if isinstance(dtype, pd.CategoricalDtype):
+        if pd.api.types.is_datetime64_any_dtype(dtype):
+            X[column] = X[column].dt.strftime("%Y-%m-%d")
+        elif isinstance(dtype, pd.CategoricalDtype):
             X[column] = X[column].astype(str)
         elif pd.api.types.is_integer_dtype(dtype):
             X[column] = X[column].astype("int64")

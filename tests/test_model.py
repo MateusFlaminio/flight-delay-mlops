@@ -199,6 +199,47 @@ def test_api_serves_the_production_model_from_mlflow(
     assert set(labels) <= set(CLASS_NAMES.values())
 
 
+def test_model_trained_on_datetime_dates_serves_api_requests(
+    data_path, local_mlflow, monkeypatch
+):
+    """preprocess.py writes FL_DATE as a datetime, the API sends "YYYY-MM-DD":
+    the logged signature must accept the string, or every /classify is a 500."""
+    flights = pd.read_parquet(data_path)
+    api_rows = flights[INPUT_COLUMNS].head(5).copy()
+    flights["FL_DATE"] = pd.to_datetime(
+        flights["FL_DATE"], format="%m/%d/%Y %I:%M:%S %p"
+    )
+    flights.to_parquet(data_path, index=False)
+    api_rows["FL_DATE"] = flights["FL_DATE"].head(5).dt.strftime("%Y-%m-%d")
+
+    version = train(
+        data_path=data_path,
+        model_name="test_model",
+        promote=True,
+        params={"max_iter": 5},
+        test_months=1,
+        gate=None,
+    )
+    model = mlflow.pyfunc.load_model(f"models:/test_model/{version}")
+    spec = {col.name: col.type.name for col in model.metadata.get_input_schema()}
+    assert spec["FL_DATE"] == "string"
+
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", mlflow.get_tracking_uri())
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "test_model")
+    monkeypatch.delenv("MODEL_ALIAS", raising=False)
+    with TestClient(app) as client:
+        response = client.post(
+            "/classify",
+            json={
+                "request_id": "datetime-dates-request",
+                "instances": api_rows.to_dict(orient="records"),
+            },
+        )
+    app.state.model = None
+    assert response.status_code == 200, response.text
+    assert len(response.json()["classifications"]) == 5
+
+
 def test_run_logs_data_provenance(data_path, local_mlflow):
     train(
         data_path=data_path,
