@@ -82,11 +82,8 @@ RECENT_KEYS = {
     "CARRIER": ("CARRIER",),
     "ORIGIN": ("ORIGIN",),
     "DEST": ("DEST",),
-    "ROUTE": ("ORIGIN", "DEST"),
     "CARRIER_ORIGIN": ("CARRIER", "ORIGIN"),
     "CARRIER_DEST": ("CARRIER", "DEST"),
-    "CARRIER_ROUTE": ("CARRIER", "ORIGIN", "DEST"),
-    "FLIGHT": ("CARRIER", "ORIGIN", "DEST", "DEP_MIN"),  # same scheduled flight
     "ORIGIN_HOUR": ("ORIGIN", "DEP_HOUR"),
     "DEST_HOUR": ("DEST", "ARR_HOUR"),
     "CARRIER_HOUR": ("CARRIER", "DEP_HOUR"),

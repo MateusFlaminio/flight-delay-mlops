@@ -2,7 +2,7 @@ FROM python:3.14-slim
 
 # dvc needs git to find the repository root
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install uv from official distroless image

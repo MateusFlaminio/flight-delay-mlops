@@ -37,8 +37,8 @@ import pandas as pd
 import pyarrow.parquet as pq
 import yaml
 from dotenv import load_dotenv
+from lightgbm import LGBMClassifier
 from mlflow.models import infer_signature
-from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
@@ -120,12 +120,13 @@ INPUT_COLUMNS = [
 ]
 
 PARAMS = {
-    "max_iter": 200,
-    "learning_rate": 0.1,
-    # About 79% of flights are on time. Without this the model would mostly
-    # predict on_time and almost never catch a delay.
+    "n_estimators": 500,
+    "learning_rate": 0.05,
+    "num_leaves": 63,
     "class_weight": "balanced",
     "random_state": 42,
+    "n_jobs": -1,
+    "verbosity": -1,
 }
 
 # Memory-lean loading: text as categories, small number types (13M rows: about
@@ -185,7 +186,7 @@ def build_pipeline(params=PARAMS, history_params=None):
     return Pipeline(
         [
             ("features", features),
-            ("model", HistGradientBoostingClassifier(**params)),
+            ("model", LGBMClassifier(**params)),
         ]
     )
 
