@@ -187,18 +187,23 @@ plus HTTP request count / latency histograms from `prometheus-fastapi-instrument
 
 ## 6. CI/CD
 
-Workflows are chained with `workflow_run`; each later stage checks out the exact
-commit (`head_sha`) the earlier one built.
+Workflow 2 follows workflow 1 through `workflow_run`. Workflows 3 and 4 are dispatched by the previous stage with
+`workflow_dispatch`, and receive the commit as an input. Each later stage checks out the exact commit the earlier
+one built.
+
+`workflow_run` runs are listed under the default branch (`dev`) in the Actions UI, even when they build `main`.
+The branch actually built is in their `SOURCE_BRANCH` / `SOURCE_SHA` env.
 
 | # | Workflow | Runner | Steps | Result |
 | - | -------- | ------ | ----- | ------ |
 | 1 | Continuous Integration | GitHub-hosted | Ruff check + format check → pytest → build/push `training` and `serving` images (`:<sha>`, push skipped on PRs) | Tested images in GHCR |
 | 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` incl. `data/joined` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
 | 3 | Continuous Staging | VM1 | Start serving `:<sha>` against `@staging`; health + inference checks; on `main` only: `registry --from-alias staging` | Model `@production` (main only) |
-| 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; `docker compose pull/up serving-api`; health + live `/classify` check | Production API updated |
+| 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; check `INFERENCE_DATA_DIR`; `docker compose pull/up` of the API, `monitoring-jobs`, exporter, alert webhook, Alertmanager, Prometheus and Grafana; recreate the API (new `@production`); restart Prometheus/Alertmanager/Grafana (rules and provisioning); `/health` + sandbox `/classify` check | Production stack updated |
 
 Concurrency groups (`vm1-staging`, `vm2-production`) prevent overlapping runs on
-the same VM. `dev` exercises stages 1–3 without touching production.
+the same VM. `dev` exercises stages 1–3 without touching production. Hosts, crons and operational checks:
+[`operations.md`](operations.md).
 
 ### Continuous training (workflow 5)
 
@@ -364,6 +369,25 @@ docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --r
   --labels /data/monitoring/labels/labels_round3.csv --log-dir /data/request_logs \
   --output-metrics /data/monitoring/rounds/round_3.json
 ```
+
+**Rounds from the live labels** (by hand until the P0 in `improvements.md` is done).
+
+The leaderboard posts labels to `POST /labels`, keyed by `request_id`. They are only in the batch
+logs: VM2 `serving/data/inference/ready/labels_*.jsonl` until VM1 pulls them at 00:05, then VM1
+`data/joined/`. To build a round:
+1. **Collect** the live `(request_id, labels)` pairs from those files.
+2. **Match** each label to the request log row with the same `request_id` and
+   `row_index` = position in the list, and write the 5 join keys plus the class to a CSV.
+3. **Score** that CSV with the command above.
+
+The request logs (about 150 MB a day, mostly sandbox) are loaded whole by the evaluation:
+- **First** stream the `mode == "live"` lines into a temporary folder and pass it as `--log-dir`.
+- **Then** run the evaluation in a throwaway container with a memory limit
+  (`docker run --rm --memory=1500m -v vm2_production_monitoring_data:/data/monitoring …`) instead
+  of `docker exec`, so it can't starve the API.
+
+A new round can fire the performance alerts at once, and with them alert-triggered retraining
+(see `improvements.md`).
 
 ### Alerting
 

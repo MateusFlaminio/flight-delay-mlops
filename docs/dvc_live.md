@@ -83,30 +83,35 @@ Folders on VM1 (repo root): `staging/` (pulled files), `data/joined/` (DVC-track
 The jobs that `dvc_setup.sh` / `vm2_setup.sh` install use `flock`, so runs never overlap.
 They log to `logs/pull.log` / `logs/ingest.log` (VM1) and `~/rotate_inference.log` (VM2).
 
-### What runs on the VMs (checked 8 Dec 2026)
+### What runs on the VMs (checked 8 Dec 2026, after the fixes)
 
 The crontabs on the VMs were edited by hand and differ from what the setup scripts
 install:
 
 | VM | Job | Setup script | Actually installed |
 | -- | --- | ------------ | ------------------ |
-| VM2 | rotate | hourly at :00, with `flock` | every 5 min, no `flock` |
-| VM1 | pull (`rsync`) | every 30 min, `*.jsonl` only | daily at 00:05, `logs/transfer.log` |
+| VM2 | rotate | hourly at :00, with `flock` | every 5 min, no `flock`; the script itself is the current one (via `rotating/`) |
+| VM1 | pull (`rsync`) | every 30 min, `*.jsonl` only | daily at 00:05, `*.jsonl` only, `logs/transfer.log` |
 | VM1 | ingest | :05 and :35 | daily at 00:10 |
 | VM1 | `git push origin vm1-data` | not installed | daily at 00:20, `logs/gitpush.log` |
 
 **Two consequences:**
 - **Live data reaches `data/joined/` (and training) once a day,** shortly after midnight.
-- **One batch was lost every night until the rotation fix.** The hand-made pull had no
-  `*.jsonl` filter and runs at 00:05, the same minute as a rotation, so it copied and deleted
-  that rotation's `.tmp` files (seen in `logs/transfer.log` on 6–8 Dec).
+- **One batch was lost every night until 8 Dec.** The hand-made pull had no `*.jsonl`
+  filter and runs at 00:05, the same minute as a rotation, so it copied and deleted that
+  rotation's `.tmp` files (seen in `logs/transfer.log` on 6–8 Dec).
+  - **Fixed on 8 Dec:** VM2's `~/rotate_inference.sh` was regenerated from `vm2_setup.sh`, and
+    VM1's pull got `--include='*.jsonl' --exclude='*'`.
+  - The previous versions are in `~/rotate_inference.sh.bak-20261208` (VM2) and
+    `~/crontab.bak-20261208` (VM1).
+  - Re-running `vm2_setup.sh` also adds its hourly cron line, so remove the duplicate rotation
+    entry afterwards.
+- **Data recovered on 8 Dec:**
+  - the 8 Dec batch (VM1 `staging/*.jsonl.tmp`, renamed);
+  - the live lines of the never-rotated `data/inference/active*.jsonl` (28 Nov–4 Dec), as
+    `ready/*_backfill.jsonl`.
 
-  To apply the fix:
-  - on VM2, regenerate `~/rotate_inference.sh` from `vm2_setup.sh`;
-  - on VM1, add `--include='*.jsonl' --exclude='*'` to the pull, or move it off a 5-minute
-    boundary.
-  - Re-running `vm2_setup.sh` also adds its hourly cron line, so remove any duplicate
-    rotation entry afterwards.
+  See the incident log in [`operations.md`](operations.md).
 
 ---
 
@@ -222,9 +227,12 @@ Both scripts are idempotent and can be re-run.
 * `data/pending/` exists only on VM1's disk and is not backed up; unmatched rows are
   lost if it is deleted.
 * Predictions that never receive labels stay pending indefinitely (no expiry rule).
-* The `data/joined.dvc` commits reach GitHub only through the daily `vm1-data` push, and
-  never reach `main` / `dev`. Training doesn't need them there: workflows 2 and 5 copy the
-  committed pointer from VM1's clone (see above), which is newer than the last push. Which
+* The `data/joined.dvc` commits reach GitHub only through the daily `vm1-data` push.
+  Training doesn't need them in `main` / `dev`: workflows 2 and 5 copy the committed pointer
+  from VM1's clone (see above), which is newer than the last push.
+  * A copy merged into `dev`/`main` (PR #33, 8 Dec) is stale at once, and is overwritten in
+    the runner's checkout.
+  * Don't open PRs from `vm1-data`. Which
   live version a model used is in MLflow (`live_data_md5`).
 * Prediction probabilities are not stored per request; only class counts are exposed
   as Prometheus metrics.
