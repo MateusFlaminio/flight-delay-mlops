@@ -159,7 +159,7 @@ When the model is served in 2024 on data from a training run that ended in Decem
 
 **`HistGradientBoostingClassifier` (HGB)** from scikit-learn was chosen as the classifier for three reasons:
 
-1. **Native NaN handling.** Airport window features that require real-time departure data are not available at inference time, so several history features may be `NaN` for flights with no prior history (e.g. a brand-new airline). HGB handles missing values internally at every split, with no imputation step needed.
+1. **Native NaN handling.** History features for a brand-new airline or airport with no prior months in the training data produce `NaN`. HGB handles missing values internally at every split, with no imputation step needed.
 
 2. **Computational efficiency.** The project specification explicitly requires computationally efficient approaches, as the VMs are limited to 4 GB RAM. HGB uses histogram binning, reducing a 1M-row float matrix to 255-bucket integer representations before tree growth. It trains in a fraction of the time of a naive gradient booster on the same data, while reaching comparable accuracy to LightGBM and XGBoost on tabular benchmarks.
 
