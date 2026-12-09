@@ -325,11 +325,11 @@ measured gain.
 **Hyperparameters**
 
 ```python
-n_estimators  = 500
+n_estimators = 500
 learning_rate = 0.05
-num_leaves    = 63
-class_weight  = "balanced"
-random_state  = 42
+num_leaves = 63
+class_weight = "balanced"
+random_state = 42
 ```
 
 - `learning_rate = 0.05` with `500` trees: a smaller step with more trees generalises
