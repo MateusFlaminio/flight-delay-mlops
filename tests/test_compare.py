@@ -51,10 +51,12 @@ def flights(months=("2023-10", "2023-11", "2023-12"), per_month=60, carriers=("A
     return window
 
 
-def register(client, months, window=None, model=None):
+def register(client, months, window=None, model=None, test_months=None):
     """A registered version whose run logs `months` as final_train_months."""
     with mlflow.start_run() as run:
         mlflow.log_param("final_train_months", months)
+        if test_months:
+            mlflow.log_param("test_months", test_months)
         if window is not None:
             folder, name = TEST_WINDOW_ARTIFACT.rsplit("/", 1)
             path = Path(run.info.run_id) / name
@@ -363,3 +365,72 @@ def test_champion_trained_with_older_code_is_scored_with_its_own_code(
     tags = local_mlflow.get_model_version(NAME, challenger).tags
     assert tags["compare_champion_version"] == champion
     assert "compare_champion_f1_macro" in tags  # the champion was actually scored
+
+
+# Rule 4: no unseen months, but both runs logged a test window on the same months
+SAME = "2023-10..2023-12"
+
+
+def champion_with_window(client, wrong_share):
+    """@production trained on every test month, its window `wrong_share` wrong."""
+    window = flights()
+    wrong = np.arange(len(window)) % 100 < wrong_share * 100
+    window["y_pred"] = with_wrong(window["y_true"].to_numpy(), wrong)
+    champion = register(client, "2023-09..2023-12", window=window, test_months=SAME)
+    client.set_registered_model_alias(NAME, PRODUCTION_ALIAS, champion)
+    return champion
+
+
+def test_same_test_months_clearly_better_challenger_wins(local_mlflow, capsys):
+    champion_with_window(local_mlflow, wrong_share=0.30)
+    challenger = register(
+        local_mlflow, "2023-09..2023-12", window=flights(), test_months=SAME
+    )
+
+    code, reason = run_main(challenger, capsys)
+
+    assert code == cmp.WIN
+    assert f"same test months {SAME}" in reason
+    tags = local_mlflow.get_model_version(NAME, challenger).tags
+    assert tags["compare_mode"] == "same_test_months"
+
+
+def test_same_test_months_needs_a_clear_gain(local_mlflow, capsys):
+    # Equal scores (e.g. a retrain on the same data) must not replace the champion
+    champion_with_window(local_mlflow, wrong_share=0.0)
+    challenger = register(
+        local_mlflow, "2023-09..2023-12", window=flights(), test_months=SAME
+    )
+
+    code, reason = run_main(challenger, capsys)
+
+    assert code == cmp.KEEP
+    assert "margin +0.005" in reason
+
+
+def test_different_test_months_keep_the_champion(local_mlflow, capsys):
+    champion_with_window(local_mlflow, wrong_share=0.30)
+    challenger = register(
+        local_mlflow,
+        "2023-09..2023-12",
+        window=flights(),
+        test_months="2023-11..2024-01",
+    )
+
+    code, reason = run_main(challenger, capsys)
+
+    assert code == cmp.KEEP
+    assert "test months differ" in reason
+
+
+def test_champion_without_a_window_keeps_it(local_mlflow, capsys):
+    champion = register(local_mlflow, "2023-09..2023-12", test_months=SAME)
+    local_mlflow.set_registered_model_alias(NAME, PRODUCTION_ALIAS, champion)
+    challenger = register(
+        local_mlflow, "2023-09..2023-12", window=flights(), test_months=SAME
+    )
+
+    code, reason = run_main(challenger, capsys)
+
+    assert code == cmp.KEEP
+    assert "has no test window" in reason
