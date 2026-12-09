@@ -149,7 +149,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 | P2 | Notebook 01 describes class 0 = early | The current preprocessing maps early → `on_time` (1) | Re-run the notebook or add a note |
 | P2 | `requires-python = ">=3.11"`, but the code needs 3.14 | `train.py` uses `except A, B:` (PEP 758); Ruff targets `py314` | Set `requires-python = ">=3.14"` |
 | P2 | Packages imported directly but not declared | `import yaml` (`train.py`) and `joblib` (`build_features.py`) only come in through mlflow / scikit-learn | Add `pyyaml` and `joblib` to the dependencies |
-| P2 | Training container rebuilds `features.parquet`, which training doesn't use | `training/entrypoint.sh` runs a full `dvc repro`, while `train.py` reads `flights_clean.parquet` | Use `dvc repro preprocess`, or drop the `build_features` output from the training path |
+| Done | Training container rebuilt `features.parquet`, which training doesn't use (OOM, exit 137, on VM1) | `training/entrypoint.sh` | Now pulls only `flights_clean.parquet` + `data/joined`, no `dvc repro`; CI fails a stale `dvc.lock` (`.github/scripts/check_dvc_lock.py`) |
 | P2 | Constant `EARLY = 0` is unused | `src/data/preprocess.py` | Remove it |
 
 ---

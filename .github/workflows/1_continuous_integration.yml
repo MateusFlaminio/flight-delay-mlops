@@ -43,6 +43,11 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
 
+      # VM1 never rebuilds DVC stages (no disk/RAM for it), it pulls what dvc.lock
+      # points to: a stage whose code or params changed must be rebuilt and pushed locally
+      - name: Check dvc.lock is up to date
+        run: uv run python .github/scripts/check_dvc_lock.py
+
   test:
     name: Run Unit and Validation Tests
     runs-on: ubuntu-latest

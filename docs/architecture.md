@@ -197,7 +197,7 @@ The branch actually built is in their `SOURCE_BRANCH` / `SOURCE_SHA` env.
 | # | Workflow | Runner | Steps | Result |
 | - | -------- | ------ | ----- | ------ |
 | 1 | Continuous Integration | GitHub-hosted | Ruff check + format check → pytest → build/push `training` and `serving` images (`:<sha>`, push skipped on PRs) | Tested images in GHCR |
-| 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` incl. `data/joined` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
+| 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` of `flights_clean.parquet` + `data/joined`, no `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
 | 3 | Continuous Staging | VM1 | Start serving `:<sha>` against `@staging`; health + inference checks; on `main` only: `registry --from-alias staging` | Model `@production` (main only) |
 | 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; check `INFERENCE_DATA_DIR`; `docker compose pull/up` of the API, `monitoring-jobs`, exporter, alert webhook, Alertmanager, Prometheus and Grafana; recreate the API (new `@production`); restart Prometheus/Alertmanager/Grafana (rules and provisioning); `/health` + sandbox `/classify` check | Production stack updated |
 

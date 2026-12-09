@@ -83,3 +83,5 @@ appended and versioned automatically on VM1 (`data/joined.dvc`). See
 
 - Any change to `src/data/preprocess.py` or the raw file reruns both stages on
   `uv run dvc repro`; commit the updated `dvc.lock` and `dvc push` the outputs.
+  VM1 never reruns stages (no disk or RAM for it), and CI fails a PR whose
+  `dvc.lock` doesn't match the stage code or params.
