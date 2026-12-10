@@ -22,7 +22,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 | Automated tests + training in GitHub Actions | Done | Workflows 1–3 |
 | Dockerised inference + CD | Done | Workflows 1, 4; VM2 compose |
 | `/classify` batch API, validation, unseen categories | Done | Pydantic schemas; `-1` / `0` fallbacks |
-| Overall performance monitoring | Partly | `evaluation.py` → MLflow + `rounds/*.json` → exporter → Grafana dashboard 3. Live labels from `POST /labels` don't reach the evaluation automatically: each round is assembled and run by hand (see §2, P0 below). First round on VM2: 8 Dec 2026 |
+| Overall performance monitoring | Done | Macro-F1 (main metric), accuracy, per-class F1, confusion matrix and label coverage per round and model version (`evaluation.py`) → MLflow `production_monitoring` + `rounds/*.json` → exporter → Grafana dashboard 3, with alerts. `monitoring-jobs` scores yesterday's live `/labels` automatically every day (§2). First round on VM2 by hand on 8 Dec 2026; the daily rounds run on VM2 from the next deploy of `main` |
 | Subgroup monitoring (airline, origin airport) | Done | `evaluation.py` subgroups → exporter → Grafana dashboard 3 |
 | Input feature drift detection | Done | `monitoring-jobs` reruns it every 15 min on the last 7 days of logs → exporter → Grafana dashboard 2 |
 | Performance drift over time | Done | Per-round MLflow runs; Prometheus keeps the exported per-round history for dashboard 3 |
@@ -134,16 +134,29 @@ while v20 was already serving.
 - **No `for:`.** Round gauges are step functions that stay set until the next round, so `for:` only
   delays the same decision. The sample floors are what remove the noise.
 
-### P2: Monitoring jobs load every request log into memory
-- **The problem:** `evaluation.load_request_logs` reads all `requests-*.jsonl` into one DataFrame before dropping sandbox rows.
-  - On VM2 that was 1.5 GB of JSON after 11 days (3.1 M rows, only 406 k of them live), growing by about 150 MB a day.
-  - Loaded in `monitoring-jobs` next to the API in VM2's 4 GB, this would likely run out of memory.
-  - For round 1, the live rows were first streamed into a temporary folder, and the evaluation ran in a separate container with `--memory=1500m`.
-- **Fix:**
-  - read line by line and keep only `mode == "live"` rows (and the requested window) before building the DataFrame;
-  - add retention for the `request_logs` volume (e.g. compress or delete days older than the drift window and the last evaluated round).
-  - Drift detection already limits itself to `--window-days`.
-  - The daily live-label rounds (`--live-labels`) already stream the logs and keep only the labelled requests (10 Dec 2026). Only `--labels` (backtests) still uses `load_request_logs`.
+### ~~P2: Monitoring jobs load every request log into memory~~ (done 10 Dec 2026)
+- **The problem:** `evaluation.load_request_logs`, and drift detection over its 7-day window,
+  read whole `requests-*.jsonl` files into pandas before dropping the sandbox rows.
+  - On VM2 that was 1.5 GB of JSON after 11 days (3.1 M rows, only 406 k of them live), growing
+    by about 150 MB a day.
+  - These jobs run in `monitoring-jobs`, next to the API on VM2's 4 GB.
+  - For round 1, the live rows had to be streamed out by hand first.
+- **Fix:** `src/monitoring/request_logs.py`, shared by drift, `--labels` evaluation and
+  `--live-labels` rounds:
+  - streams the lines and drops sandbox lines before parsing them;
+  - keeps only the fields asked for (drift: 7 columns) and builds the DataFrame column by column.
+  - **Measured** on 300 k synthetic logged flights (129 MB, 13 % live), above each module's
+    import baseline:
+    - drift: about 23 MB instead of about 500 MB;
+    - `--labels` evaluation: about 65 MB;
+    - both run 2–4× faster.
+- **Retention:**
+  - `monitoring-jobs` gzips days older than 8 (`REQUEST_LOG_COMPRESS_AFTER_DAYS`) in place, and
+    every reader accepts `.jsonl.gz`. The writes are atomic, and an interrupted run is repaired
+    on the next pass;
+  - `REQUEST_LOG_DELETE_AFTER_DAYS` (default 0) deletes old days, if the disk ever needs it.
+- **Tests:** `tests/test_request_logs.py`. The `monitoring-jobs` loop test also checks the
+  compression.
 
 ### ~~P1: Scheduled drift detection on VM2~~ (done 30 Nov 2026)
 - The `monitoring-jobs` compose service reruns `drift_detection` every `DRIFT_INTERVAL_SECONDS` (default 900) on the last `DRIFT_WINDOW_DAYS` (default 7) of the `request_logs` volume, using the new `--window-days` flag, and writes `drift.json` to the `monitoring_data` volume.

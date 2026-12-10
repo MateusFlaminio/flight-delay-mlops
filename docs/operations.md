@@ -113,8 +113,12 @@ and MLflow's Postgres.
 - Removing old `:<sha>` tags frees nothing while a newer image shares their layers.
 
 **VM2:**
-- **The API's request logs** (`request_logs` volume) grow by about 150 MB a day, with no
-  retention.
+- **The API's request logs** (`request_logs` volume) grow by about 150 MB a day:
+  - `monitoring-jobs` gzips days older than 8 days (`REQUEST_LOG_COMPRESS_AFTER_DAYS`), which
+    makes them roughly ten times smaller. The first pass after the deploy compresses the backlog
+    since 28 Nov;
+  - set `REQUEST_LOG_DELETE_AFTER_DAYS` to delete old days too (default 0, keep);
+  - check with `docker exec flight-delay-monitoring-jobs ls -la /data/request_logs`.
 - **Old serving images** accumulate.
 - **Leftover pre-rotation logs:** `~/flight-delay-mlops/data/inference/active*.jsonl`
   (946 MB, root-owned), from before the inference folder moved.

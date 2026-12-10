@@ -35,11 +35,26 @@ def test_monitoring_jobs_reads_the_labels_and_writes_rounds():
     assert "--live-labels /data/request_logs" in command
     assert '--output-metrics "/data/monitoring/rounds/round_$${DAY}.json"' in command
     assert '--model-version "$${VERSION}"' in command
-    assert "request_logs:/data/request_logs:ro" in service["volumes"]
+    # writable: the retention step gzips old days in place
+    assert "request_logs:/data/request_logs" in service["volumes"]
     assert "monitoring_data:/data/monitoring" in service["volumes"]
     env = dict(item.split("=", 1) for item in service["environment"])
     assert env["EVAL_MIN_SUBGROUP_SAMPLES"] == "${EVAL_MIN_SUBGROUP_SAMPLES:-200}"
     assert env["SERVING_HEALTH_URL"] == "http://serving-api:8000/health"
+
+
+def test_monitoring_jobs_compresses_old_logs_before_drift():
+    service = jobs_service()
+    command = service["command"][-1]
+    retention = command.index("python -m src.monitoring.request_logs")
+    assert retention < command.index("python -m src.monitoring.drift_detection")
+    assert '--compress-after-days "$${REQUEST_LOG_COMPRESS_AFTER_DAYS}"' in command
+    env = dict(item.split("=", 1) for item in service["environment"])
+    # above the 7-day drift window and the evaluation lookback; deleting is opt-in
+    assert env["REQUEST_LOG_COMPRESS_AFTER_DAYS"] == (
+        "${REQUEST_LOG_COMPRESS_AFTER_DAYS:-8}"
+    )
+    assert env["REQUEST_LOG_DELETE_AFTER_DAYS"] == "${REQUEST_LOG_DELETE_AFTER_DAYS:-0}"
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
@@ -59,6 +74,8 @@ def test_one_pass_scores_yesterday_once(tmp_path, monkeypatch):
         predictions=["on_time", "severe_delay"],
     )
     log_labels("r1", yesterday, "live", ["on_time", "on_time"])
+    old = logs / "requests-2026-01-01.jsonl"
+    old.write_text('{"request_id": "x", "mode": "live"}\n', encoding="utf-8")
 
     env = {
         **os.environ,
@@ -70,6 +87,8 @@ def test_one_pass_scores_yesterday_once(tmp_path, monkeypatch):
         "EVAL_MIN_SUBGROUP_SAMPLES": "1",
         # nothing listens here: the round is scored without a version filter
         "SERVING_HEALTH_URL": "http://127.0.0.1:9/health",
+        "REQUEST_LOG_COMPRESS_AFTER_DAYS": "8",
+        "REQUEST_LOG_DELETE_AFTER_DAYS": "0",
     }
     script = loop_script(data)
 
@@ -87,6 +106,11 @@ def test_one_pass_scores_yesterday_once(tmp_path, monkeypatch):
         return result.stdout
 
     first = run()
+
+    assert "Compressed requests-2026-01-01.jsonl.gz" in first
+    assert not old.exists()
+    assert (logs / "requests-2026-01-01.jsonl.gz").is_file()
+    assert (logs / f"requests-{yesterday.date().isoformat()}.jsonl").is_file()
 
     day = yesterday.date().isoformat()
     assert f"Round {day}, model version 20" in first

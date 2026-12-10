@@ -34,6 +34,10 @@ services:
       - mlops_network
 
   # Scheduled monitoring jobs, every DRIFT_INTERVAL_SECONDS:
+  # - request log retention: days older than REQUEST_LOG_COMPRESS_AFTER_DAYS are gzipped
+  #   in place (about 10x smaller; every reader accepts .jsonl.gz), and days older than
+  #   REQUEST_LOG_DELETE_AFTER_DAYS are deleted (0 = never). Needs request_logs writable;
+  #   it never touches today's file, which the API appends to;
   # - input drift detection on the live request logs -> drift.json;
   # - once per UTC day, an evaluation round for yesterday's live labels (labels-<day>.jsonl,
   #   written by POST /labels next to the request logs), scored for the model version the
@@ -55,14 +59,21 @@ services:
       # Same floor as compare.py: smaller airports give noisy subgroup F1 (SubgroupF1Gap)
       - EVAL_MIN_SUBGROUP_SAMPLES=${EVAL_MIN_SUBGROUP_SAMPLES:-200}
       - SERVING_HEALTH_URL=http://serving-api:8000/health
+      - REQUEST_LOG_COMPRESS_AFTER_DAYS=${REQUEST_LOG_COMPRESS_AFTER_DAYS:-8}
+      - REQUEST_LOG_DELETE_AFTER_DAYS=${REQUEST_LOG_DELETE_AFTER_DAYS:-0}
     volumes:
-      - request_logs:/data/request_logs:ro
+      - request_logs:/data/request_logs
       - monitoring_data:/data/monitoring
     command:
       - sh
       - -c
       - |
         while true; do
+          python -m src.monitoring.request_logs \
+            --log-dir /data/request_logs \
+            --compress-after-days "$${REQUEST_LOG_COMPRESS_AFTER_DAYS}" \
+            --delete-after-days "$${REQUEST_LOG_DELETE_AFTER_DAYS}" \
+            || echo "request log retention failed; logs left as they are"
           python -m src.monitoring.drift_detection \
             --reference /data/monitoring/reference_sample.parquet \
             --current /data/request_logs \

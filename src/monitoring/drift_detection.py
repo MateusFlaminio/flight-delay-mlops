@@ -22,6 +22,8 @@ import pandas as pd
 from scipy.spatial.distance import jensenshannon
 from scipy.stats import ks_2samp
 
+from src.monitoring.request_logs import list_log_files, log_file_date, read_log_rows
+
 DEFAULT_REFERENCE_PATH = Path("data/processed/flights_clean.parquet")
 DEFAULT_CATEGORICAL_FEATURES = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST"]
 DEFAULT_NUMERICAL_FEATURES = ["DISTANCE", "CRS_DEP_TIME", "CRS_ARR_TIME"]
@@ -318,22 +320,13 @@ def write_drift_output(
     return target
 
 
-def _read_jsonl_file(path: Path) -> pd.DataFrame:
-    if path.stat().st_size == 0:
-        return pd.DataFrame()
-    return pd.read_json(path, lines=True, dtype=False, convert_dates=False)
-
-
-def _log_file_date(path: Path) -> date | None:
-    """Date of a requests-YYYY-MM-DD.jsonl file, or None if the name doesn't parse."""
-    try:
-        return date.fromisoformat(path.stem.removeprefix("requests-"))
-    except ValueError:
-        return None
+def _read_jsonl_file(path: Path, **kwargs) -> pd.DataFrame:
+    """Stream one JSON-lines file (plain or .gz) without type or date conversion."""
+    return read_log_rows([path], **{"live_only": False, **kwargs})
 
 
 def _within_window(path: Path, window_days: int, today: date) -> bool:
-    file_date = _log_file_date(path)
+    file_date = log_file_date(path)
     return file_date is not None and file_date > today - timedelta(days=window_days)
 
 
@@ -342,17 +335,22 @@ def _read_table(
     *,
     window_days: int | None = None,
     today: date | None = None,
+    live_only: bool = False,
+    columns: Sequence[str] | None = None,
 ) -> pd.DataFrame:
-    """Read a table file or a directory of requests-*.jsonl logs.
+    """Read a table file or a directory of requests-*.jsonl[.gz] logs.
 
     For a directory, ``window_days`` keeps only the logs of the last N UTC days
     (today included), so drift reflects recent traffic instead of all history.
+    JSON lines are streamed: ``live_only`` drops sandbox rows and ``columns``
+    keeps only those fields before anything reaches pandas, so a week of
+    (mostly sandbox) logs never sits in memory whole.
     """
     if window_days is not None and window_days < 1:
         raise ValueError("window_days must be at least one")
     table_path = Path(path)
     if table_path.is_dir():
-        jsonl_files = sorted(table_path.glob("requests-*.jsonl"))
+        jsonl_files = list_log_files(table_path)
         if window_days is not None:
             today = today or datetime.now(UTC).date()
             jsonl_files = [
@@ -363,16 +361,15 @@ def _read_table(
                 f"No requests-*.jsonl files found in directory {table_path}"
                 + (f" for the last {window_days} days" if window_days else "")
             )
-        frames = [df for f in jsonl_files if not (df := _read_jsonl_file(f)).empty]
-        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        return read_log_rows(jsonl_files, live_only=live_only, columns=columns)
 
     suffix = table_path.suffix.lower()
     if suffix in {".parquet", ".pq"}:
         return pd.read_parquet(table_path)
     if suffix == ".csv":
         return pd.read_csv(table_path)
-    if suffix == ".jsonl":
-        return _read_jsonl_file(table_path)
+    if suffix == ".jsonl" or table_path.name.endswith(".jsonl.gz"):
+        return _read_jsonl_file(table_path, live_only=live_only, columns=columns)
     raise ValueError(
         f"Unsupported input format {table_path.suffix!r}; use CSV, Parquet, or JSONL"
     )
@@ -450,7 +447,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.current is None:
         return
 
-    current_df = _read_table(args.current, window_days=args.window_days)
+    current_df = _read_table(
+        args.current,
+        window_days=args.window_days,
+        live_only=not args.include_sandbox,
+        # only what calculate_drift reads, so the other fields never load
+        columns=[*args.categorical, *args.numerical, "mode"],
+    )
     effective_current = (
         current_df if args.include_sandbox else _filter_live_rows(current_df)
     )

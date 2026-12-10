@@ -92,8 +92,8 @@ every class ≥ 1 % of test predictions).
 
 ### Feature drift detection
 
-Compares a batch (CSV, Parquet, a JSONL file, or a directory of `requests-*.jsonl`
-request logs) with the 2022–2023 reference data: PSI and Jensen-Shannon divergence
+Compares a batch (CSV, Parquet, a JSONL file, or a directory of `requests-*.jsonl[.gz]`
+request logs, streamed with sandbox rows dropped) with the 2022–2023 reference data: PSI and Jensen-Shannon divergence
 for categorical features, two-sample KS for numeric features.
 
 ```bash

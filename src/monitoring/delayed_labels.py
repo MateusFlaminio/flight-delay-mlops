@@ -34,11 +34,16 @@ from src.monitoring.evaluation import (
     evaluate_joined_round,
     write_parquet_atomic,
 )
+from src.monitoring.request_logs import (
+    iter_log_rows,
+    list_log_files,
+    log_file_date,
+    rows_to_frame,
+)
 
 logger = logging.getLogger(__name__)
 
 LABELS_GLOB = "labels-*.jsonl"
-REQUEST_LOGS_GLOB = "requests-*.jsonl"
 DEFAULT_LOOKBACK_DAYS = 7
 JOIN_COLUMNS = ["request_id", "row_index"]
 # The API logs json.dumps(...) with request_id first: '{"request_id": "<id>", ...'
@@ -113,13 +118,6 @@ def load_live_labels(path: str | Path) -> pd.DataFrame:
     return flights[columns].sort_values(JOIN_COLUMNS).reset_index(drop=True)
 
 
-def _log_file_date(path: Path) -> date | None:
-    try:
-        return date.fromisoformat(path.stem.removeprefix("requests-"))
-    except ValueError:
-        return None
-
-
 def _request_id_of(line: str) -> str | None:
     """Cheap request_id read without parsing the whole line (None if unsure)."""
     if not line.startswith(_REQUEST_ID_PREFIX):
@@ -138,44 +136,37 @@ def load_predictions_for_requests(
     since: date | None = None,
     until: date | None = None,
 ) -> pd.DataFrame:
-    """Stream requests-*.jsonl and keep the live rows of the given requests only.
+    """Stream requests-*.jsonl[.gz] and keep the live rows of the given requests only.
 
     ``since`` / ``until`` (inclusive) restrict the files by the UTC date in their
     name; files whose name has no date are always read. A flight logged twice
     (same request_id and row_index) keeps its latest prediction.
     """
     wanted = {str(request_id) for request_id in request_ids}
-    paths = sorted(Path(log_dir).glob(REQUEST_LOGS_GLOB))
+    paths = list_log_files(log_dir)
     if not paths:
         raise FileNotFoundError(f"No request logs found in {log_dir}")
-
-    rows: list[dict] = []
-    for path in paths:
-        file_date = _log_file_date(path)
-        if file_date is not None and (
+    paths = [
+        path
+        for path in paths
+        if (file_date := log_file_date(path)) is None
+        or not (
             (since is not None and file_date < since)
             or (until is not None and file_date > until)
-        ):
-            continue
-        with path.open(encoding="utf-8") as handle:
-            for line in handle:
-                request_id = _request_id_of(line)
-                if request_id is not None and request_id not in wanted:
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if (
-                    not isinstance(row, dict)
-                    or str(row.get("request_id")) not in wanted
-                ):
-                    continue
-                mode = str(row.get("mode") or "live").strip().lower()
-                if mode == "live":
-                    rows.append(row)
+        )
+    ]
 
-    predictions = pd.DataFrame(rows)
+    def labelled(line: str) -> bool:
+        # cheap read of the leading request_id: most lines are skipped unparsed
+        request_id = _request_id_of(line)
+        return request_id is None or request_id in wanted
+
+    rows = (
+        row
+        for row in iter_log_rows(paths, live_only=True, line_filter=labelled)
+        if str(row.get("request_id")) in wanted
+    )
+    predictions = rows_to_frame(rows)
     if predictions.empty:
         return predictions
     predictions["request_id"] = predictions["request_id"].astype(str)

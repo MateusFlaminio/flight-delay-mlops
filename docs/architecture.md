@@ -341,6 +341,19 @@ POST /labels ─► request_logs/labels-<day>.jsonl ─► monitoring-jobs      
 - `monitoring-jobs`, `monitoring-exporter` and `alert-webhook-logger` run the same image as `serving-api`, and workflow 4 deploys them (and restarts Prometheus, Alertmanager and Grafana to load rule, routing and provisioning changes).
   They share the named volume `monitoring_data`. It's a named volume rather than a bind mount because the
   runner's checkout (`git clean -ffdx`) would delete git-ignored files under `data/`.
+- **Reading the request logs** (about 150 MB a day, mostly sandbox) goes through
+  `src/monitoring/request_logs.py`:
+  - the lines are streamed, and sandbox lines are dropped before they are parsed;
+  - only the fields a job needs are kept, and the DataFrame is built column by column;
+  - drift keeps 7 columns of the live rows. Evaluation (`--labels`) keeps the live rows.
+    `--live-labels` keeps only the labelled requests.
+- **Retention:**
+  - on each pass, `monitoring-jobs` first gzips the days older than
+    `REQUEST_LOG_COMPRESS_AFTER_DAYS` (default 8, above the 7-day drift window and the label
+    lookback) in place, as `requests-<day>.jsonl.gz`. Every reader accepts both forms;
+  - `REQUEST_LOG_DELETE_AFTER_DAYS` (default 0 = never) deletes old days for good;
+  - today's file, which the API appends to, is never touched. So `monitoring-jobs` mounts
+    `request_logs` read-write.
 - `src/monitoring/exporter.py` re-reads the files on every scrape and holds no state. If a file is missing or broken,
   `flight_monitoring_source_up{source="drift"|"evaluation"}` drops to 0. The "Monitoring Pipeline Freshness"
   row on dashboards 2 and 3 shows that value, plus the age of the last drift run and evaluation.
@@ -410,9 +423,9 @@ docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --r
   --output-metrics /data/monitoring/rounds/round_3.json
 ```
 
-`--labels` loads every request log into memory (about 150 MB a day, mostly sandbox; P2 in
-`improvements.md`). On VM2, first stream the `mode == "live"` lines into a temporary folder and
-pass it as `--log-dir`, and run it in a memory-capped throwaway container as above.
+`--labels` streams every request log but keeps only the live rows. That's about 400 k flights
+after the first 11 days on VM2, so run it in a memory-capped throwaway container as above rather
+than with `docker exec`.
 
 A new round can fire the performance alerts at once, and with them alert-triggered retraining
 (see `improvements.md`).

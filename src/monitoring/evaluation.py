@@ -62,6 +62,7 @@ import pandas as pd
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, recall_score
 
 from src.data.preprocess import TARGET_COLUMN, parse_flight_dates
+from src.monitoring.request_logs import list_log_files, read_log_rows
 
 CLASS_NAMES = {1: "on_time", 2: "moderate_delay", 3: "severe_delay"}
 LABELS = list(CLASS_NAMES.values())  # ["on_time", "moderate_delay", "severe_delay"]
@@ -312,21 +313,20 @@ def write_round_metrics(
 
 
 def load_request_logs(log_dir: str | Path, *, live_only: bool = True) -> pd.DataFrame:
-    """Load all requests-*.jsonl files written by the API (one row per classified flight)."""
-    paths = sorted(Path(log_dir).glob("requests-*.jsonl"))
+    """Load the API's request logs (requests-*.jsonl[.gz]), one row per classified flight.
+
+    The lines are streamed and, with ``live_only``, sandbox rows are dropped before
+    they reach pandas (src/monitoring/request_logs.py), so the mostly-sandbox logs
+    never sit in memory whole.
+    """
+    paths = list_log_files(log_dir)
     if not paths:
         raise FileNotFoundError(f"No request logs found in {log_dir}")
-    # An empty file would add a 0-column frame (same rule as drift_detection)
-    paths = [p for p in paths if p.stat().st_size > 0]
-    if not paths:
-        raise ValueError(f"Request logs in {log_dir} are empty")
-
-    # convert_dates=False prevents pandas from parsing CRS_DEP_TIME (e.g. 900) as a timestamp
-    logs = pd.concat(
-        (pd.read_json(p, lines=True, dtype=False, convert_dates=False) for p in paths),
-        ignore_index=True,
-    )
-    return _filter_live_rows(logs) if live_only else logs
+    logs = read_log_rows(paths, live_only=live_only)
+    if logs.empty:
+        kept = "live rows" if live_only else "rows"
+        raise ValueError(f"Request logs in {log_dir} are empty (no {kept})")
+    return logs
 
 
 def _with_normalized_keys(df: pd.DataFrame) -> pd.DataFrame:
