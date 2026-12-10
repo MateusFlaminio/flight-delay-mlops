@@ -93,10 +93,12 @@ Round 1 was built by hand (`architecture.md` §8, 390 label requests, v5 macro-F
 3. **`evaluation.py --live-labels <dir|file> [--date] [--model-version] [--lookback-days]`.** With a
    directory, it scores `labels-<date>.jsonl` (default: yesterday), and `round_id` is the date. A
    file is a backfill from VM2 `ready/` or VM1 `data/joined/`.
-4. **`monitoring-jobs`** scores yesterday once a day:
+4. **`monitoring-jobs`** scores each finished day once, oldest first:
    - only for the version `/health` reports as serving;
    - subgroups need ≥ `EVAL_MIN_SUBGROUP_SAMPLES` flights (default 200);
-   - `rounds_done/<day>` marks a finished day, and a failed day is retried every 15 min.
+   - `rounds_done/<day>` marks a finished day. A failed day is retried every 15 min for
+     `EVAL_CATCHUP_DAYS` days (default 7), and later days wait behind it, so the newest round
+     is always the one evaluated last.
 5. **Tests:** `test_delayed_labels.py` and `test_monitoring_jobs.py`, which runs one pass of the
    real compose loop.
 

@@ -75,7 +75,7 @@ university network; the login user is `admin` (credentials are shared within the
 | Memory / disk | `free -m`, `df -h /` | ≥ 1.5 GB available; disk < 90 % |
 | Batch logs | `ls -la ~/flight-delay-mlops/serving/data/inference`; `tail ~/rotate_inference.log` | `active.jsonl` grows once traffic resumes; a `rotated …` line every 5 min with traffic |
 | Drift job | `docker logs --tail 5 flight-delay-monitoring-jobs` | no `FileNotFoundError` (see §4 for the reference sample) |
-| Daily evaluation round | `docker exec flight-delay-monitoring-jobs ls /data/monitoring/rounds /data/monitoring/rounds_done` | yesterday's `round_<day>.json` once live labels came in; its marker in `rounds_done/`. `docker logs` shows `Round <day>, model version N` or `evaluation of <day> failed` (retried every 15 min) |
+| Daily evaluation round | `docker exec flight-delay-monitoring-jobs ls /data/monitoring/rounds /data/monitoring/rounds_done` | yesterday's `round_<day>.json` once live labels came in; its marker in `rounds_done/`. `docker logs` shows `Round <day>, model version N` or `evaluation of <day> failed` (retried every 15 min for 7 days; later days wait behind it) |
 | Prometheus | `curl -s localhost:9090/api/v1/targets` | 4 targets `up` |
 | Retraining trigger | `docker logs flight-delay-alert-webhook \| head` | `Retraining trigger on for [...]` |
 | Grafana | `http://10.17.0.235:3000` | login works; dashboards 1 and 2 have data; dashboard 3 needs a round (§4) |

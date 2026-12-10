@@ -378,8 +378,10 @@ docker cp reference_sample.parquet flight-delay-monitoring-jobs:/data/monitoring
 (`active_labels.jsonl`, unchanged) and also a copy, `labels-<UTC day>.jsonl` (`request_id`, `mode`,
 `labels`), next to the request logs in `REQUEST_LOG_DIR`. On every 15-min pass, after drift,
 `monitoring-jobs`:
-1. takes yesterday (UTC) as the round, `round_id` = the date. It skips it if
-   `monitoring_data:/rounds_done/<day>` exists or there is no `labels-<day>.jsonl`;
+1. takes each of the last `EVAL_CATCHUP_DAYS` finished UTC days (default 7), **oldest first**, as a
+   round, `round_id` = the date. It skips a day if `monitoring_data:/rounds_done/<day>` exists or
+   there is no `labels-<day>.jsonl`. So a day missed at midnight (container down, MLflow down all
+   day) is still scored on a later pass;
 2. asks the API's `/health` for the serving `model_version`. Only flights that version served are
    scored, so a round never judges (and alerts on) a retired model. If the API doesn't answer, it
    scores every version;
@@ -391,7 +393,10 @@ docker cp reference_sample.parquet flight-delay-monitoring-jobs:/data/monitoring
      `evaluate_joined_round`. Subgroups need `EVAL_MIN_SUBGROUP_SAMPLES` flights (default 200,
      like `compare.py`);
 4. writes `rounds/round_<day>.json` and the marker `rounds_done/<day>` (also when no label was
-   live). A failed day leaves no marker and is retried on the next pass.
+   live). A failed day leaves no marker, and the pass **stops there**: it and the later days are
+   retried on the next pass. The exporter shows the round evaluated last, so an older day must
+   never be scored after a newer one (it would bring back a stale round). A day that keeps
+   failing holds the later ones back until it leaves the window, loudly in `docker logs`.
 
 Labels that arrive more than a day late (on a day already scored) count in the round of the day
 they arrived.

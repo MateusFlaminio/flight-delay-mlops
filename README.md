@@ -130,8 +130,8 @@ uv run python -m src.monitoring.evaluation --live-labels request_logs --date 202
   --log-dir request_logs --output-metrics rounds/round_2026-12-09.json
 ```
 
-On VM2, `monitoring-jobs` runs this once a day for yesterday, for the serving model
-version.
+On VM2, `monitoring-jobs` runs this once for each finished day, for the serving model
+version. A day missed at midnight is caught up later, oldest first (`EVAL_CATCHUP_DAYS`, default 7).
 
 ### Monitoring exporter
 
