@@ -121,6 +121,18 @@ Logs one MLflow run per serving model version to the `production_monitoring`
 experiment (macro-F1, accuracy, per-class F1, confusion matrix, label coverage, and
 per-airline / per-origin subgroups with at least `--min-subgroup-samples` flights).
 
+The live labels posted to `POST /labels` are also written to `labels-<day>.jsonl` in
+`REQUEST_LOG_DIR`. They are scored by matching each label to its prediction on
+`(request_id, row_index)`:
+
+```bash
+uv run python -m src.monitoring.evaluation --live-labels request_logs --date 2026-12-09 \
+  --log-dir request_logs --output-metrics rounds/round_2026-12-09.json
+```
+
+On VM2, `monitoring-jobs` runs this once a day for yesterday, for the serving model
+version.
+
 ### Monitoring exporter
 
 ```bash

@@ -34,6 +34,16 @@ Usage, after a round's labels are ingested:
     python -m src.monitoring.evaluation --round-id 3 --labels <labels.parquet|csv>
         [--log-dir request_logs] [--label-column ARR_DELAY_CLASS]
         [--output-metrics metrics.json] [--min-subgroup-samples 30]
+
+Usage for the live labels posted to POST /labels (src/monitoring/delayed_labels.py),
+matched on (request_id, row_index) instead of the flight keys:
+    python -m src.monitoring.evaluation --live-labels <dir|file.jsonl>
+        [--date YYYY-MM-DD] [--round-id ID] [--model-version N] [--lookback-days 7]
+        [--log-dir request_logs] [--output-metrics rounds/round_<date>.json]
+With a directory, the round scores labels-<date>.jsonl (default: yesterday, UTC) and
+round_id defaults to the date. A file (e.g. a batch log from VM2 ready/ or VM1
+data/joined/) is a backfill; round_id is then required. No live labels -> exit 0.
+monitoring-jobs runs the directory form daily on VM2.
 MLFLOW_TRACKING_URI decides where the runs go.
 """
 
@@ -41,7 +51,8 @@ import argparse
 import json
 import math
 import os
-from datetime import UTC, datetime
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -416,13 +427,8 @@ def evaluate_round(
     if joined.empty:
         raise ValueError(f"No logged prediction matched a label in round {round_id}")
 
-    # Atomically write the joined predictions and ground truth as a Parquet file
     if joined_path is not None:
-        target = Path(joined_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f"{target.name}.tmp")
-        joined.to_parquet(tmp, index=False)
-        os.replace(tmp, target)
+        write_parquet_atomic(joined, joined_path)
 
     return evaluate_joined_round(
         joined,
@@ -431,6 +437,15 @@ def evaluate_round(
         metrics_path=metrics_path,
         min_subgroup_samples=min_subgroup_samples,
     )
+
+
+def write_parquet_atomic(df: pd.DataFrame, path: str | Path) -> None:
+    """Write ``df`` as Parquet via a temporary file, so readers never see half a file."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.tmp")
+    df.to_parquet(tmp, index=False)
+    os.replace(tmp, target)
 
 
 def _check_min_subgroup_samples(min_subgroup_samples: int) -> None:
@@ -487,16 +502,51 @@ def evaluate_joined_round(
     return run_ids
 
 
-def main() -> None:
+def _parse_date(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not a YYYY-MM-DD date: {value!r}") from exc
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Score the API's logged predictions against one round of delayed labels"
     )
-    parser.add_argument("--round-id", required=True, help="Round ID to evaluate")
     parser.add_argument(
+        "--round-id",
+        help="Round ID to evaluate (required with --labels and a --live-labels file; "
+        "defaults to --date for a --live-labels directory)",
+    )
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--labels",
-        required=True,
         type=Path,
-        help=".parquet or .csv file with the delayed labels for this round",
+        help=".parquet or .csv file with the delayed labels for this round, "
+        "matched on the flight keys",
+    )
+    source.add_argument(
+        "--live-labels",
+        type=Path,
+        help="Labels posted to POST /labels: the REQUEST_LOG_DIR (reads "
+        "labels-<date>.jsonl) or one .jsonl file; matched on request_id and row_index",
+    )
+    parser.add_argument(
+        "--date",
+        type=_parse_date,
+        help="With a --live-labels directory: the UTC day whose labels are scored "
+        "(default: yesterday)",
+    )
+    parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=7,
+        help="With --live-labels: read request logs from this many days before the "
+        "first label",
+    )
+    parser.add_argument(
+        "--model-version",
+        help="With --live-labels: score only the flights this model version served",
     )
     parser.add_argument(
         "--log-dir",
@@ -519,21 +569,65 @@ def main() -> None:
         default=DEFAULT_MIN_SUBGROUP_SAMPLES,
         help="Minimum scored flights for an airline/origin subgroup to be reported",
     )
+    return parser
 
-    args = parser.parse_args()
 
-    run_ids = evaluate_round(
-        load_request_logs(args.log_dir),
-        _read_labels_file(args.labels),
-        args.round_id,
-        args.label_column,
+def _run_live(args: argparse.Namespace, parser: argparse.ArgumentParser):
+    from src.monitoring.delayed_labels import evaluate_live_round, labels_file_for
+
+    labels_path = args.live_labels
+    round_id = args.round_id
+    if labels_path.is_dir():
+        day = args.date or (datetime.now(UTC).date() - timedelta(days=1))
+        labels_path = labels_file_for(labels_path, day)
+        round_id = round_id or day.isoformat()
+        if not labels_path.is_file():
+            print(f"No labels file {labels_path}; nothing to evaluate")
+            return None
+    elif round_id is None:
+        parser.error("--round-id is required with a --live-labels file")
+
+    run_ids = evaluate_live_round(
+        labels_path,
+        args.log_dir,
+        round_id,
+        lookback_days=args.lookback_days,
+        model_version=args.model_version,
         metrics_path=args.output_metrics,
         joined_path=args.output_joined,
         min_subgroup_samples=args.min_subgroup_samples,
     )
+    if run_ids is None:
+        print(f"No live labels to score in {labels_path}")
+    return round_id, run_ids
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _check_min_subgroup_samples(args.min_subgroup_samples)
+
+    if args.live_labels is not None:
+        result = _run_live(args, parser)
+        if result is None or result[1] is None:
+            return
+        round_id, run_ids = result
+    else:
+        if args.round_id is None:
+            parser.error("--round-id is required with --labels")
+        round_id = args.round_id
+        run_ids = evaluate_round(
+            load_request_logs(args.log_dir),
+            _read_labels_file(args.labels),
+            round_id,
+            args.label_column,
+            metrics_path=args.output_metrics,
+            joined_path=args.output_joined,
+            min_subgroup_samples=args.min_subgroup_samples,
+        )
 
     for version, run_id in run_ids.items():
-        print(f"Round {args.round_id}, model version {version}: logged run {run_id}")
+        print(f"Round {round_id}, model version {version}: logged run {run_id}")
 
 
 if __name__ == "__main__":

@@ -33,10 +33,13 @@ services:
     networks:
       - mlops_network
 
-  # Scheduled monitoring jobs. Runs input drift detection on the live request logs
-  # every DRIFT_INTERVAL_SECONDS and writes drift.json for the exporter. Per-round
-  # evaluation is run in this container by hand once labels are released
-  # (see docs/architecture.md, section 8).
+  # Scheduled monitoring jobs, every DRIFT_INTERVAL_SECONDS:
+  # - input drift detection on the live request logs -> drift.json;
+  # - once per UTC day, an evaluation round for yesterday's live labels (labels-<day>.jsonl,
+  #   written by POST /labels next to the request logs), scored for the model version the
+  #   API serves -> rounds/round_<day>.json. A marker in rounds_done/ records a finished
+  #   day (also one without labels to score); a failed day is retried on the next pass.
+  # The exporter publishes both (see docs/architecture.md, section 8).
   monitoring-jobs:
     image: ${IMAGE_REPOSITORY:-flight-delay-api}:production
     container_name: flight-delay-monitoring-jobs
@@ -49,6 +52,9 @@ services:
       - GIT_PYTHON_REFRESH=quiet
       - DRIFT_INTERVAL_SECONDS=${DRIFT_INTERVAL_SECONDS:-900}
       - DRIFT_WINDOW_DAYS=${DRIFT_WINDOW_DAYS:-7}
+      # Same floor as compare.py: smaller airports give noisy subgroup F1 (SubgroupF1Gap)
+      - EVAL_MIN_SUBGROUP_SAMPLES=${EVAL_MIN_SUBGROUP_SAMPLES:-200}
+      - SERVING_HEALTH_URL=http://serving-api:8000/health
     volumes:
       - request_logs:/data/request_logs:ro
       - monitoring_data:/data/monitoring
@@ -63,6 +69,19 @@ services:
             --window-days "$${DRIFT_WINDOW_DAYS}" \
             --output /data/monitoring/drift.json \
             || echo "drift detection failed; keeping the previous drift.json"
+          DAY=$$(python -c "import datetime as d; print(d.datetime.now(d.UTC).date() - d.timedelta(days=1))")
+          DONE=/data/monitoring/rounds_done/$${DAY}
+          if [ ! -e "$${DONE}" ] && [ -f "/data/request_logs/labels-$${DAY}.jsonl" ]; then
+            VERSION=$$(python -c "import json, os, urllib.request; print(json.load(urllib.request.urlopen(os.environ['SERVING_HEALTH_URL'], timeout=10)).get('model_version') or '')" 2>/dev/null || true)
+            python -m src.monitoring.evaluation \
+              --live-labels /data/request_logs \
+              --date "$${DAY}" \
+              $${VERSION:+--model-version "$${VERSION}"} \
+              --min-subgroup-samples "$${EVAL_MIN_SUBGROUP_SAMPLES}" \
+              --output-metrics "/data/monitoring/rounds/round_$${DAY}.json" \
+              && mkdir -p /data/monitoring/rounds_done && touch "$${DONE}" \
+              || echo "evaluation of $${DAY} failed; retrying on the next pass"
+          fi
           sleep "$${DRIFT_INTERVAL_SECONDS}"
         done
     networks:

@@ -326,15 +326,16 @@ Detailed in [`dvc_live.md`](dvc_live.md).
 | API health, throughput, latency, 5xx | instrumentator + `flight_delay_model_ready` | Grafana dashboard 1 |
 | Predicted-class mix vs training reference | `flight_delay_predictions_total`, reference gauge; recording rules in `prometheus/rules.yml` compute 15 min shares and a prediction PSI (≥ 30 predictions) | Grafana dashboard 1 |
 | Input feature drift | `src/monitoring/drift_detection.py`: PSI + JS on `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`; KS on `DISTANCE`, `CRS_DEP_TIME`, `CRS_ARR_TIME`; live rows only | `monitoring-jobs` writes `drift.json` every 15 min (last 7 days of logs); exporter → Grafana dashboard 2 |
-| Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with labels on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME`; one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | MLflow; `rounds/round_<id>.json` → exporter → Grafana dashboard 3 (`flight_model_*`) |
+| Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with the live `/labels` on `(request_id, row_index)` (`delayed_labels.py`, `--live-labels`), or with a labels file on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME` (`--labels`, backtests); one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | `monitoring-jobs` scores yesterday's live labels once a day; MLflow; `rounds/round_<id>.json` → exporter → Grafana dashboard 3 (`flight_model_*`) |
 | Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 30) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; exporter → dashboard 3 (`flight_subgroup_*`) |
 
 ### Offline monitoring on VM2
 
 ```
-request_logs ─► monitoring-jobs (drift every 15 min) ─► monitoring_data:/drift.json ─┐
-labels file ─► docker exec monitoring-jobs … evaluation ─► monitoring_data:/rounds/ ─┤
-                                                         monitoring-exporter :9101 ◄─┘ ◄── Prometheus ◄── Grafana 2 & 3
+request_logs ─► monitoring-jobs (drift every 15 min) ──────► monitoring_data:/drift.json ─┐
+POST /labels ─► request_logs/labels-<day>.jsonl ─► monitoring-jobs                          │
+                (evaluation of yesterday, once a day) ──────► monitoring_data:/rounds/ ────┤
+                                                              monitoring-exporter :9101 ◄──┘ ◄── Prometheus ◄── Grafana 2 & 3
 ```
 
 - `monitoring-jobs`, `monitoring-exporter` and `alert-webhook-logger` run the same image as `serving-api`, and workflow 4 deploys them (and restarts Prometheus, Alertmanager and Grafana to load rule, routing and provisioning changes).
@@ -360,7 +361,46 @@ uv run python -m src.monitoring.drift_detection --save-reference-sample referenc
 docker cp reference_sample.parquet flight-delay-monitoring-jobs:/data/monitoring/reference_sample.parquet
 ```
 
-**Per round**, once labels are released:
+**Daily rounds from the live labels** (automatic). `POST /labels` writes its batch log for VM1
+(`active_labels.jsonl`, unchanged) and also a copy, `labels-<UTC day>.jsonl` (`request_id`, `mode`,
+`labels`), next to the request logs in `REQUEST_LOG_DIR`. On every 15-min pass, after drift,
+`monitoring-jobs`:
+1. takes yesterday (UTC) as the round, `round_id` = the date. It skips it if
+   `monitoring_data:/rounds_done/<day>` exists or there is no `labels-<day>.jsonl`;
+2. asks the API's `/health` for the serving `model_version`. Only flights that version served are
+   scored, so a round never judges (and alerts on) a retired model. If the API doesn't answer, it
+   scores every version;
+3. runs `evaluation --live-labels /data/request_logs --date <day>`:
+   - `delayed_labels.py` drops sandbox labels and keeps a request's last post;
+   - it **streams** the request logs from 7 days (`--lookback-days`) before the first label and
+     keeps only the labelled requests' live rows, so memory stays small;
+   - it matches each label to its prediction on `(request_id, row_index)` and scores it with
+     `evaluate_joined_round`. Subgroups need `EVAL_MIN_SUBGROUP_SAMPLES` flights (default 200,
+     like `compare.py`);
+4. writes `rounds/round_<day>.json` and the marker `rounds_done/<day>` (also when no label was
+   live). A failed day leaves no marker and is retried on the next pass.
+
+Labels that arrive more than a day late (on a day already scored) count in the round of the day
+they arrived.
+
+**Backfill** (labels from before this change, or a lost day): the batch logs have the same fields,
+so score a file directly. Run it in a memory-capped throwaway container, not next to the API:
+
+```bash
+docker run --rm --memory=1500m --network vm2_production_mlops_network \
+  -e MLFLOW_TRACKING_URI -e GIT_PYTHON_REFRESH=quiet \
+  -v vm2_production_request_logs:/data/request_logs:ro \
+  -v vm2_production_monitoring_data:/data/monitoring \
+  -v "$PWD/serving/data/inference/ready:/labels:ro" \
+  <serving image> python -m src.monitoring.evaluation --round-id backfill-1 \
+  --live-labels /labels/labels_<stamp>.jsonl --log-dir /data/request_logs \
+  --output-metrics /data/monitoring/rounds/round_backfill-1.json
+```
+
+VM1 `data/joined/` files work the same way after a `dvc pull`. `--lookback-days` widens the window
+if the predictions are older than a week.
+
+**Per round from a labels file** (backtests: flights you sent yourself with their known class):
 
 ```bash
 docker exec flight-delay-monitoring-jobs mkdir -p /data/monitoring/labels  # docker cp needs it
@@ -370,21 +410,9 @@ docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --r
   --output-metrics /data/monitoring/rounds/round_3.json
 ```
 
-**Rounds from the live labels** (by hand until the P0 in `improvements.md` is done).
-
-The leaderboard posts labels to `POST /labels`, keyed by `request_id`. They are only in the batch
-logs: VM2 `serving/data/inference/ready/labels_*.jsonl` until VM1 pulls them at 00:05, then VM1
-`data/joined/`. To build a round:
-1. **Collect** the live `(request_id, labels)` pairs from those files.
-2. **Match** each label to the request log row with the same `request_id` and
-   `row_index` = position in the list, and write the 5 join keys plus the class to a CSV.
-3. **Score** that CSV with the command above.
-
-The request logs (about 150 MB a day, mostly sandbox) are loaded whole by the evaluation:
-- **First** stream the `mode == "live"` lines into a temporary folder and pass it as `--log-dir`.
-- **Then** run the evaluation in a throwaway container with a memory limit
-  (`docker run --rm --memory=1500m -v vm2_production_monitoring_data:/data/monitoring …`) instead
-  of `docker exec`, so it can't starve the API.
+`--labels` loads every request log into memory (about 150 MB a day, mostly sandbox; P2 in
+`improvements.md`). On VM2, first stream the `mode == "live"` lines into a temporary folder and
+pass it as `--log-dir`, and run it in a memory-capped throwaway container as above.
 
 A new round can fire the performance alerts at once, and with them alert-triggered retraining
 (see `improvements.md`).

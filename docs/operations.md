@@ -75,6 +75,7 @@ university network; the login user is `admin` (credentials are shared within the
 | Memory / disk | `free -m`, `df -h /` | ≥ 1.5 GB available; disk < 90 % |
 | Batch logs | `ls -la ~/flight-delay-mlops/serving/data/inference`; `tail ~/rotate_inference.log` | `active.jsonl` grows once traffic resumes; a `rotated …` line every 5 min with traffic |
 | Drift job | `docker logs --tail 5 flight-delay-monitoring-jobs` | no `FileNotFoundError` (see §4 for the reference sample) |
+| Daily evaluation round | `docker exec flight-delay-monitoring-jobs ls /data/monitoring/rounds /data/monitoring/rounds_done` | yesterday's `round_<day>.json` once live labels came in; its marker in `rounds_done/`. `docker logs` shows `Round <day>, model version N` or `evaluation of <day> failed` (retried every 15 min) |
 | Prometheus | `curl -s localhost:9090/api/v1/targets` | 4 targets `up` |
 | Retraining trigger | `docker logs flight-delay-alert-webhook \| head` | `Retraining trigger on for [...]` |
 | Grafana | `http://10.17.0.235:3000` | login works; dashboards 1 and 2 have data; dashboard 3 needs a round (§4) |
@@ -93,7 +94,7 @@ university network; the login user is `admin` (credentials are shared within the
 | Step | When | How |
 | ---- | ---- | --- |
 | Drift reference sample | once per new `monitoring_data` volume (the first full deploy on 8 Dec created it empty) | `architecture.md` §8, "One-time setup" |
-| Evaluation round (fills dashboard 3) | after labels arrive; not automated (P0 in `improvements.md`) | `architecture.md` §8, "Rounds from the live labels". Run it in a memory-capped container, and expect performance alerts (and possibly a retraining run) right after |
+| Evaluation round backfill | only for labels posted before the daily rounds were deployed, or a lost day (daily rounds are automatic, §3) | `architecture.md` §8, "Backfill". Run it in a memory-capped container, and expect performance alerts (and possibly a retraining run) right after |
 | VM2 inference folder | once per VM2 | `bash infrastructure/vm2_production/scripts/vm2_setup.sh`; workflow 4 refuses to deploy without `$INFERENCE_DATA_DIR/ready` |
 | Grafana admin login | once | repository variable `GF_SECURITY_ADMIN_USER` and secret `GF_SECURITY_ADMIN_PASSWORD`; the compose file refuses to start without them |
 

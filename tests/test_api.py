@@ -254,6 +254,41 @@ def test_labels_log_mode_tag(request_log_dir, mode: str) -> None:
     assert lines[0]["mode"] == mode
 
 
+def test_labels_are_also_logged_next_to_the_request_logs(request_log_dir) -> None:
+    client.post(
+        "/labels",
+        json={
+            "request_id": "labels-request",
+            "mode": "live",
+            "labels": ["on_time", "severe_delay"],
+            "outcomes": [{"flight_id": "flight-1"}],
+        },
+    )
+
+    (path,) = request_log_dir.glob("labels-*.jsonl")
+    (line,) = [json.loads(line) for line in path.read_text().splitlines()]
+    assert line["request_id"] == "labels-request"
+    assert line["mode"] == "live"
+    assert line["labels"] == ["on_time", "severe_delay"]
+    assert path.name == f"labels-{line['received_at'][:10]}.jsonl"
+    assert "outcomes" not in line
+
+
+def test_labels_copy_failure_does_not_fail_the_request(
+    request_log_dir, monkeypatch
+) -> None:
+    blocker = request_log_dir / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(blocker))
+
+    response = client.post(
+        "/labels", json={"request_id": "labels-request", "labels": ["on_time"]}
+    )
+
+    assert response.status_code == 200
+    assert (request_log_dir / "active_labels.jsonl").exists()
+
+
 def test_labels_write_failure_returns_500(request_log_dir, monkeypatch) -> None:
     blocker = request_log_dir / "not_a_dir"
     blocker.write_text("")

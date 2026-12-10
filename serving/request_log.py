@@ -12,6 +12,14 @@ Each line has:
     mode           "live" or "sandbox"
     <the 10 input fields of FlightRecord>
     prediction     on_time | moderate_delay | severe_delay
+
+Ground-truth labels from POST /labels go to labels-YYYY-MM-DD.jsonl in the same folder
+(UTC date they were received), one line per label request:
+    request_id     the request_id of the /classify batch they label
+    received_at    UTC ISO-8601 time the labels arrived
+    mode           "live" or "sandbox"
+    labels         list of classes, in the order of the batch (labels[i] <-> row_index i)
+src/monitoring/delayed_labels.py matches them to the request log for evaluation rounds.
 """
 
 import json
@@ -73,3 +81,30 @@ def log_batch(
                 handle.write("\n".join(lines) + "\n")
     except Exception:
         logger.exception("Could not write request log")
+
+
+def log_labels(
+    request_id: str,
+    received_at: datetime,
+    mode: Literal["live", "sandbox"],
+    labels: list[str],
+) -> None:
+    """Append one line per label request. Never raises (the batch log is authoritative)."""
+    try:
+        line = json.dumps(
+            {
+                "request_id": request_id,
+                "received_at": received_at.isoformat(),
+                "mode": mode,
+                "labels": list(labels),
+            },
+            default=str,
+        )
+        directory = log_dir()
+        path = directory / f"labels-{received_at:%Y-%m-%d}.jsonl"
+        with _lock:
+            directory.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except Exception:
+        logger.exception("Could not write labels log")
