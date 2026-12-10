@@ -114,10 +114,44 @@ def test_load_model_loads_resolved_version_once(monkeypatch) -> None:
             for sample in metric.samples
         }
         assert reference_f1 == {"7": 0.48}
+        assert model_info() == {"7": 1.0}
     finally:
         for label in ("on_time", "moderate_delay", "severe_delay"):
             serving_app.PREDICTION_REFERENCE_SHARE.remove(label)
         serving_app.MODEL_REFERENCE_F1.clear()
+        serving_app.MODEL_INFO.clear()
+
+
+def model_info() -> dict[str, float]:
+    return {
+        sample.labels["model_version"]: sample.value
+        for metric in serving_app.MODEL_INFO.collect()
+        for sample in metric.samples
+    }
+
+
+def test_model_info_is_set_without_a_reference_f1(monkeypatch) -> None:
+    # the alerts' serving-version filter must not depend on test_f1_macro existing
+    client = SimpleNamespace(
+        get_model_version_by_alias=lambda name, alias: SimpleNamespace(
+            version="9", run_id=None
+        ),
+    )
+    monkeypatch.setattr(
+        serving_app,
+        "mlflow",
+        SimpleNamespace(
+            set_tracking_uri=Mock(),
+            MlflowClient=lambda: client,
+            pyfunc=SimpleNamespace(load_model=Mock(return_value=object())),
+        ),
+    )
+
+    try:
+        serving_app.load_model()
+        assert model_info() == {"9": 1.0}
+    finally:
+        serving_app.MODEL_INFO.clear()
 
 
 def test_model_ready_resets_after_lifespan_shutdown(monkeypatch) -> None:
@@ -252,6 +286,41 @@ def test_labels_log_mode_tag(request_log_dir, mode: str) -> None:
     ]
     assert response.status_code == 200
     assert lines[0]["mode"] == mode
+
+
+def test_labels_are_also_logged_next_to_the_request_logs(request_log_dir) -> None:
+    client.post(
+        "/labels",
+        json={
+            "request_id": "labels-request",
+            "mode": "live",
+            "labels": ["on_time", "severe_delay"],
+            "outcomes": [{"flight_id": "flight-1"}],
+        },
+    )
+
+    (path,) = request_log_dir.glob("labels-*.jsonl")
+    (line,) = [json.loads(line) for line in path.read_text().splitlines()]
+    assert line["request_id"] == "labels-request"
+    assert line["mode"] == "live"
+    assert line["labels"] == ["on_time", "severe_delay"]
+    assert path.name == f"labels-{line['received_at'][:10]}.jsonl"
+    assert "outcomes" not in line
+
+
+def test_labels_copy_failure_does_not_fail_the_request(
+    request_log_dir, monkeypatch
+) -> None:
+    blocker = request_log_dir / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(blocker))
+
+    response = client.post(
+        "/labels", json={"request_id": "labels-request", "labels": ["on_time"]}
+    )
+
+    assert response.status_code == 200
+    assert (request_log_dir / "active_labels.jsonl").exists()
 
 
 def test_labels_write_failure_returns_500(request_log_dir, monkeypatch) -> None:

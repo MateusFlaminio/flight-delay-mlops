@@ -22,7 +22,7 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
 | Automated tests + training in GitHub Actions | Done | Workflows 1–3 |
 | Dockerised inference + CD | Done | Workflows 1, 4; VM2 compose |
 | `/classify` batch API, validation, unseen categories | Done | Pydantic schemas; `-1` / `0` fallbacks |
-| Overall performance monitoring | Partly | `evaluation.py` → MLflow + `rounds/*.json` → exporter → Grafana dashboard 3. Live labels from `POST /labels` don't reach the evaluation automatically: each round is assembled and run by hand (see §2, P0 below). First round on VM2: 8 Dec 2026 |
+| Overall performance monitoring | Done | Macro-F1 (main metric), accuracy, per-class F1, confusion matrix and label coverage per round and model version (`evaluation.py`) → MLflow `production_monitoring` + `rounds/*.json` → exporter → Grafana dashboard 3, with alerts. `monitoring-jobs` scores yesterday's live `/labels` automatically every day (§2). First round on VM2 by hand on 8 Dec 2026; the daily rounds run on VM2 from the next deploy of `main` |
 | Subgroup monitoring (airline, origin airport) | Done | `evaluation.py` subgroups → exporter → Grafana dashboard 3 |
 | Input feature drift detection | Done | `monitoring-jobs` reruns it every 15 min on the last 7 days of logs → exporter → Grafana dashboard 2 |
 | Performance drift over time | Done | Per-round MLflow runs; Prometheus keeps the exported per-round history for dashboard 3 |
@@ -72,52 +72,93 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
   - The "challenger wins → smoke test" path ran on `feat/ct-smoke-test` (8 Dec 2026), where promotion is skipped off `main`.
 - **This alert should not have triggered retraining:** it came from a round for the previous model (v5) and from small airports. See the P1 on performance alerts below.
 
-### P0: No automatic evaluation rounds from the live labels (dashboard 3 stays empty)
-**Problem.** Found on 8 Dec 2026, after the first full deploy to VM2: dashboard 3 had never shown data.
-- **No round ever ran on VM2.** Dashboard 3 only reads `rounds/round_<id>.json` in the `monitoring_data` volume, and nothing produces that file automatically.
-- **`evaluate_round` only accepts a labels file** joined on the 5 `JOIN_KEYS`. That format suits backtests, where you send BTS flights yourself and keep their classes, which is how the local test (PR #25) filled the dashboard.
-- **Live ground truth arrives at `POST /labels`, keyed by `request_id`.** The API writes it only to the batch log `active_labels.jsonl` (`INFERENCE_LOG_DIR`). The rotation cron moves that file to `ready/`, and VM1 pulls and deletes it every night (`data/joined/`). So:
-  - the `monitoring-jobs` container never sees the labels;
-  - after 00:05 they are no longer on VM2 at all.
-- **No job schedules the evaluation.** `monitoring-jobs` only runs drift detection.
+### ~~P0: No automatic evaluation rounds from the live labels (dashboard 3 stays empty)~~ (done 10 Dec 2026)
+**Problem (8 Dec 2026).** Dashboard 3 never showed data:
+- no job produced `rounds/round_<id>.json`;
+- `evaluate_round` only joined a labels file on the 5 `JOIN_KEYS`;
+- the live `/labels` (keyed by `request_id`) only reached the batch log, which VM1 pulls off VM2 every night.
 
-**Workaround used on 8 Dec 2026 (round 1, by hand):** see `architecture.md` §8, "Rounds from the live labels".
-- **Labels:** 390 live label requests, from VM1 `data/joined/` plus VM2 `ready/labels_*.jsonl`.
-- **Matching:** each label is matched to its logged prediction on `(request_id, row_index)`. All 390 requests matched, giving 390,000 flights.
-- **Output:** a labels CSV with the 5 join keys and the class, scored with `--labels` as usual.
-- **Result:** v5 macro-F1 0.3388, label coverage 0.9997.
+Round 1 was built by hand (`architecture.md` §8, 390 label requests, v5 macro-F1 0.3388).
 
 **Fix:**
-1. **API:** `/labels` also appends `labels-YYYY-MM-DD.jsonl` (`request_id`, `mode`, `labels`) to `REQUEST_LOG_DIR`, next to the request logs. The write catches its own exceptions, like the other logs.
-2. **`evaluation.py`:** add a `--live-labels <dir> [--since …]` mode. It joins labels to predictions exactly on `(request_id, row_index)` (no key collisions) and calls `evaluate_joined_round(joined, round_id, n_labels=...)`, which already handles the scoring, subgroups, MLflow and the round JSON.
-3. **`monitoring-jobs`:** run it on a schedule, e.g. daily over the labels received in the last 24 h, with `round_id` = the date. Only for the serving model version (see the alerting item below).
-4. **Optional:** the same loader on VM1's `data/joined/` (explode the list columns) for backfills.
+1. **API:** `/labels` also appends `labels-YYYY-MM-DD.jsonl` (`request_id`, `received_at`, `mode`,
+   `labels`) to `REQUEST_LOG_DIR`, via `request_log.log_labels`. A failed write never fails the
+   request; the batch log stays authoritative.
+2. **`src/monitoring/delayed_labels.py`** (was an empty placeholder):
+   - loads live labels (sandbox dropped, a request's last post wins);
+   - **streams** only the labelled requests' live rows out of the request logs, within a 7-day
+     lookback;
+   - matches labels to predictions on `(request_id, row_index)`;
+   - scores through `evaluate_joined_round`.
+3. **`evaluation.py --live-labels <dir|file> [--date] [--model-version] [--lookback-days]`.** With a
+   directory, it scores `labels-<date>.jsonl` (default: yesterday), and `round_id` is the date. A
+   file is a backfill from VM2 `ready/` or VM1 `data/joined/`.
+4. **`monitoring-jobs`** scores each finished day once, oldest first:
+   - only for the version `/health` reports as serving;
+   - subgroups need ≥ `EVAL_MIN_SUBGROUP_SAMPLES` flights (default 200);
+   - `rounds_done/<day>` marks a finished day. A failed day is retried every 15 min for
+     `EVAL_CATCHUP_DAYS` days (default 7), and later days wait behind it, so the newest round
+     is always the one evaluated last.
+5. **Tests:** `test_delayed_labels.py` and `test_monitoring_jobs.py`, which runs one pass of the
+   real compose loop.
 
-### P1: Performance alerts can trigger retraining from noisy or stale rounds
-**What happened on 8 Dec 2026.** Round 1 scored v5, the production model before that day's deploy; v20 was already serving.
+**Left open:**
+- **Deployment:** this takes effect on VM2 after the next `dev` → `main` deploy. Labels posted
+  before then must be backfilled by hand.
+- **Late labels:** a label that arrives more than a day after the previous one counts in the
+  round of the day it arrives.
+
+### ~~P1: Performance alerts can trigger retraining from noisy or stale rounds~~ (done 10 Dec 2026)
+**What happened on 8 Dec 2026.** Round 1 scored v5, the production model before that day's deploy,
+while v20 was already serving.
 - `SubgroupF1Gap` fired straight away for 13 small origin airports (FNT, LCK, RFD, …).
 - The alert webhook then started workflow 5 on `main`.
 
 **Causes:**
-- `SubgroupF1Gap` has no `for:`, so a single exported round fires it.
-- **Subgroups count from 30 flights** (`--min-subgroup-samples`, default 30). At that size, macro-F1 for a small airport is mostly noise, and with hundreds of airports some always fall 0.15 below the average.
-- **No check on the serving model.** The performance alerts (`SubgroupF1Gap`, `ModelF1DropVsReference`, `ModelF1BelowQualityGate`) group by `model_version`, but don't check that it is the version serving now. A round for a retired model can therefore retrain or "roll back" the current one.
+- the rules didn't check that the scored version is the one serving;
+- subgroups counted from 30 flights;
+- the model-level rules needed only 100 flights, where macro-F1 noise (±0.05) is as large as
+  their threshold.
 
 **Fix:**
-- raise `--min-subgroup-samples` to 200, the same floor `compare.py` uses;
-- or only alert on subgroups with `flight_subgroup_n_samples >= 200` in the rule;
-- restrict the retraining alerts to the model version in `flight_delay_model_reference_f1_macro`, which the API exports for the version it serves;
-- update the promtool tests in `prometheus/tests/alerts_test.yml`.
+- **API:** exports `flight_delay_model_info{model_version} 1` for the version it serves.
+  `ModelF1DropVsReference`, `ModelF1BelowQualityGate`, `SubgroupF1Gap` and `LowLabelCoverage`
+  join on it, so a retired version's round can neither retrain nor "roll back" the current model.
+- **Model-level rules:** need ≥ 2000 labelled flights (`compare.DEFAULT_MIN_SAMPLES`, about
+  ±0.01).
+- **`SubgroupF1Gap`:** needs `flight_subgroup_n_samples >= 200` in the rule.
+  `--min-subgroup-samples` now defaults to 200 (`compare.py`'s floor), and `monitoring-jobs` passes
+  200 too.
+- **promtool tests:**
+  - a retired version that would trip every rule stays silent;
+  - a 1000-flight round and a 100-flight subgroup are silent;
+  - a mutation check confirmed that the cases fail without the filters.
+- **No `for:`.** Round gauges are step functions that stay set until the next round, so `for:` only
+  delays the same decision. The sample floors are what remove the noise.
 
-### P2: Monitoring jobs load every request log into memory
-- **The problem:** `evaluation.load_request_logs` reads all `requests-*.jsonl` into one DataFrame before dropping sandbox rows.
-  - On VM2 that was 1.5 GB of JSON after 11 days (3.1 M rows, only 406 k of them live), growing by about 150 MB a day.
-  - Loaded in `monitoring-jobs` next to the API in VM2's 4 GB, this would likely run out of memory.
-  - For round 1, the live rows were first streamed into a temporary folder, and the evaluation ran in a separate container with `--memory=1500m`.
-- **Fix:**
-  - read line by line and keep only `mode == "live"` rows (and the requested window) before building the DataFrame;
-  - add retention for the `request_logs` volume (e.g. compress or delete days older than the drift window and the last evaluated round).
-  - Drift detection already limits itself to `--window-days`.
+### ~~P2: Monitoring jobs load every request log into memory~~ (done 10 Dec 2026)
+- **The problem:** `evaluation.load_request_logs`, and drift detection over its 7-day window,
+  read whole `requests-*.jsonl` files into pandas before dropping the sandbox rows.
+  - On VM2 that was 1.5 GB of JSON after 11 days (3.1 M rows, only 406 k of them live), growing
+    by about 150 MB a day.
+  - These jobs run in `monitoring-jobs`, next to the API on VM2's 4 GB.
+  - For round 1, the live rows had to be streamed out by hand first.
+- **Fix:** `src/monitoring/request_logs.py`, shared by drift, `--labels` evaluation and
+  `--live-labels` rounds:
+  - streams the lines and drops sandbox lines before parsing them;
+  - keeps only the fields asked for (drift: 7 columns) and builds the DataFrame column by column.
+  - **Measured** on 300 k synthetic logged flights (129 MB, 13 % live), above each module's
+    import baseline:
+    - drift: about 23 MB instead of about 500 MB;
+    - `--labels` evaluation: about 65 MB;
+    - both run 2–4× faster.
+- **Retention:**
+  - `monitoring-jobs` gzips days older than 8 (`REQUEST_LOG_COMPRESS_AFTER_DAYS`) in place, and
+    every reader accepts `.jsonl.gz`. The writes are atomic, and an interrupted run is repaired
+    on the next pass;
+  - `REQUEST_LOG_DELETE_AFTER_DAYS` (default 0) deletes old days, if the disk ever needs it.
+- **Tests:** `tests/test_request_logs.py`. The `monitoring-jobs` loop test also checks the
+  compression.
 
 ### ~~P1: Scheduled drift detection on VM2~~ (done 30 Nov 2026)
 - The `monitoring-jobs` compose service reruns `drift_detection` every `DRIFT_INTERVAL_SECONDS` (default 900) on the last `DRIFT_WINDOW_DAYS` (default 7) of the `request_logs` volume, using the new `--window-days` flag, and writes `drift.json` to the `monitoring_data` volume.
@@ -126,8 +167,8 @@ This is a backlog based on a full read of the repository on 30 November 2026, ch
   - The same happens whenever the volume is recreated.
   - **Fix:** have workflow 4 (or `vm2_setup.sh`) check for the file and print a clear warning; or let `monitoring-jobs` build it from a sample shipped in the image.
 
-### P1: `src/monitoring/delayed_labels.py` is an empty placeholder
-- Either implement the label-ingestion helper it was meant to be, or delete it.
+### ~~P1: `src/monitoring/delayed_labels.py` is an empty placeholder~~ (done 10 Dec 2026)
+- It now holds the live-label rounds (see the P0 above).
 
 ### P2: Model quality
 - `MonthlySplit` cross-validation and hyperparameter search are not used in `train.py`. Training uses a single hold-out month and fixed parameters.
