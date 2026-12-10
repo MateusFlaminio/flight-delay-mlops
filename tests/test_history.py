@@ -219,7 +219,7 @@ def test_each_training_row_matches_the_reference_at_its_own_gap(data):
     out = make(train_gap_max_months=12).fit_transform(flights, labels)
     for i in np.random.default_rng(3).choice(len(flights), 40, replace=False):
         gap = int(out[GAP_FEATURE].iloc[i])
-        for key in ("CARRIER", "ROUTE", "FLIGHT", "ORIGIN_MONTH"):
+        for key in ("CARRIER", "CARRIER_ORIGIN", "DEST_HOUR", "ORIGIN_MONTH"):
             expected = naive_rate(flights, labels, months, i, key, "DELAYED", lag=gap)
             got = out[f"HIST_DELAYED_{key}"].iloc[i]
             assert got == pytest.approx(expected, rel=1e-5, nan_ok=True), (key, i)

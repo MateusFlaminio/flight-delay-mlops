@@ -101,8 +101,9 @@ the first step of the model pipeline, so it is fit on training data only.
 | Group | Features | Learned in `fit`? |
 | ----- | -------- | ----------------- |
 | Departure time | `DEP_MINUTE`, `DEP_HOUR`, `DEP_SIN`, `DEP_COS` | no |
+| Arrival time | `ARR_MINUTE`, `ARR_HOUR`, `ARR_SIN`, `ARR_COS` | no |
 | Distance | `DISTANCE` | no |
-| Calendar | `DAY`, `DAY_SIN`, `DAY_COS`, `MONTH`, `MONTH_SIN`, `MONTH_COS` | no |
+| Calendar | `DAY_OF_WEEK`, `DAY_OF_WEEK_SIN`, `DAY_OF_WEEK_COS`, `DAY`, `DAY_SIN`, `DAY_COS`, `MONTH`, `MONTH_SIN`, `MONTH_COS` | no |
 | Airport traffic | `ORIGIN_TRAFFIC`, `DEST_TRAFFIC` (share of training flights) | yes — unseen airport → 0 |
 | Categoricals | `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE`, `DEST_STATE` (integer codes, alphabetical) | yes — unseen value → −1 |
 
@@ -128,13 +129,19 @@ CSV report (`date_time_problems.csv`) if any are malformed.
      learns what the API sees now.
    - The feature steps also see a **uniform sample of `history_rows` (1M) older flights**,
      so the delay history covers earlier months and last year's same month.
-   - **Why:** VM1 has 4 GB of RAM. The classifier holds a float64 copy of all 47 features
-     (≈1 GB per 1M rows); the full 11.5M training rows would need about 11 GB. With
-     samples, the measured macro-F1 matched the full-data run.
-4. **Pipeline.** `FeatureUnion(FlightFeatures, DelayHistoryFeatures)` →
-   `HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, class_weight="balanced")`.
-   `DelayHistoryFeatures` adds recency-weighted, smoothed delay rates per airline, airport,
-   route, scheduled flight and hour, from months strictly before the flight's own month.
+   - **Why:** VM1 has 4 GB of RAM and the training container 3 GB. A full run on 1M rows
+     peaks at about 3.8 GB locally, 2M rows at 4.6 GB. The newest rows beat rows spread
+     over the year (2023-10..12: 0.367 vs 0.358), and with the decision weights 2M rows
+     didn't beat 1M (0.379 vs 0.384).
+4. **Pipeline.** `FeatureUnion(FlightFeatures, DelayHistoryFeatures)` (25 + 23 features) →
+   `ClassWeightedClassifier(LGBMClassifier(n_estimators=500, learning_rate=0.05,
+   num_leaves=63, class_weight="balanced"))`. `DelayHistoryFeatures` adds recency-weighted,
+   smoothed delay rates per airline, airport, airline + airport and hour, from months
+   strictly before the flight's own month. **Decision weights** (`src/models/decision.py`):
+   before the main fit, a model trained without the newest month predicts it, and per-class
+   weights on the probabilities are tuned for macro-F1 on it (balanced training predicts the
+   delay classes too often). 2023-10..12: macro-F1 0.367 → 0.384. Logged as
+   `decision_weight_<class>`; the refit reuses them.
    **Evaluation** on the test months, predicted in chunks: macro-F1 (main metric), accuracy,
    per-class precision / recall / F1, and predicted-class shares.
 5. Log to MLflow: params, data split info, metrics, classification report, confusion
@@ -197,7 +204,7 @@ The branch actually built is in their `SOURCE_BRANCH` / `SOURCE_SHA` env.
 | # | Workflow | Runner | Steps | Result |
 | - | -------- | ------ | ----- | ------ |
 | 1 | Continuous Integration | GitHub-hosted | Ruff check + format check → pytest → build/push `training` and `serving` images (`:<sha>`, push skipped on PRs) | Tested images in GHCR |
-| 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` incl. `data/joined` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
+| 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` of `flights_clean.parquet` + `data/joined`, no `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
 | 3 | Continuous Staging | VM1 | Start serving `:<sha>` against `@staging`; health + inference checks; on `main` only: `registry --from-alias staging` | Model `@production` (main only) |
 | 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; check `INFERENCE_DATA_DIR`; `docker compose pull/up` of the API, `monitoring-jobs`, exporter, alert webhook, Alertmanager, Prometheus and Grafana; recreate the API (new `@production`); restart Prometheus/Alertmanager/Grafana (rules and provisioning); `/health` + sandbox `/classify` check | Production stack updated |
 
@@ -267,8 +274,13 @@ so it can't be scored on them fairly. Instead:
   flights.
 - **Win:** at least **2 000** such flights, macro-F1 **no more than 0.01 lower** than the
   champion's (`--margin -0.01`), and the worst airline / origin subgroup macro-F1 (groups with
-  ≥ 200 flights) no more than **0.02** lower than the champion's. Otherwise, including "no new
-  months" (a retrain on the same data), the champion is kept.
+  ≥ 200 flights) no more than **0.02** lower than the champion's.
+- **No new months** (fewer than 2 000 such flights): if both runs logged a test window over the
+  **same months**, compare those windows instead. Each holds a pre-refit model's predictions
+  with the same data cutoff, so it is like for like; this is how a code change is judged. The
+  challenger needs macro-F1 **≥ champion + 0.005** (`--same-window-margin`; a data update alone
+  moves it ~0.004) and the same subgroup check, so a retrain on the same data can't win by
+  noise. Different months or no champion window keep the champion.
 
 The rule is **non-inferiority**, not "must be better". The pre-refit model never saw the test
 window, which is the newest months. After a new round, it has learned from *less* recent data

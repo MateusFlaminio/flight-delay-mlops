@@ -58,7 +58,7 @@ jobs:
     name: Retrain, Compare and Promote
     runs-on: [self-hosted, VM1]
     # Training fits twice (gate model + refit). Measured locally in a 3 GB container:
-    # ~3 min; VM1 has fewer cores, and dvc pull/repro comes first. Revisit after the
+    # ~3 min; VM1 has fewer cores, and dvc pull comes first. Revisit after the
     # first run on VM1.
     timeout-minutes: 60
 
@@ -261,3 +261,9 @@ jobs:
             echo "- Serving smoke test: ${SMOKE_TEST:-skipped}"
             echo "- Promoted and redeploy started: ${PROMOTED:-skipped}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # Every run pulls images tagged with a new commit SHA; without this they fill
+      # the VM's disk. Images still used by a container (running or not) are kept.
+      - name: Remove old Docker images
+        if: always()
+        run: docker image prune -a -f --filter "until=24h" || true

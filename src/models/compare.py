@@ -20,8 +20,15 @@ labelled data fairly. Instead:
    macro-F1 is at least champion + --margin, and its worst airline / origin
    subgroup macro-F1 (groups with >= --min-subgroup-samples flights) is not
    more than --max-subgroup-drop below the champion's.
-4. No months the champion hasn't seen (e.g. a retrain on the same data), or
-   too few flights -> keep the champion.
+4. No months the champion hasn't seen, or too few flights: fall back to the
+   test windows both runs logged, if they cover the same months. Each was
+   predicted by its pre-refit model, trained on data up to the same month, so
+   that is like for like too (it is how a code change is judged). Here the
+   challenger must be clearly better, macro-F1 >= champion + --same-window-margin
+   (default +0.005, above the ~0.004 a data update alone moves it), with the same
+   subgroup check on each model's own window. A retrain on the same data can't
+   pass it by noise. Different test months, or no window for the champion ->
+   keep the champion.
 
 The default margin is negative (non-inferiority): the challenger only has to
 be no more than 0.01 worse. Its pre-refit model never saw the test window (the
@@ -74,6 +81,8 @@ DEFAULT_MIN_SAMPLES = 2000
 # Non-inferiority: the challenger may be at most 0.01 worse (see the docstring).
 DEFAULT_MARGIN = -0.01
 DEFAULT_MAX_SUBGROUP_DROP = 0.02
+# Same-test-months fallback (rule 4): the challenger must be clearly better
+DEFAULT_SAME_WINDOW_MARGIN = 0.005
 # The worst subgroup over ~300 airports with only 30 flights each (the
 # monitoring minimum) is mostly noise and would veto at random.
 DEFAULT_MIN_SUBGROUP_SAMPLES = 200
@@ -262,11 +271,98 @@ def decide(
     return Decision(WIN, f"challenger wins: {scores}", tags)
 
 
+def decide_same_window(
+    challenger_window,
+    champion_window,
+    months,
+    margin=DEFAULT_SAME_WINDOW_MARGIN,
+    max_subgroup_drop=DEFAULT_MAX_SUBGROUP_DROP,
+    min_subgroup_samples=DEFAULT_MIN_SUBGROUP_SAMPLES,
+):
+    """
+    Rule 4, without MLflow: both test windows cover `months` and hold the
+    predictions of each run's pre-refit model. Each model is scored on its own
+    window (live data added since may have grown it a little).
+    """
+    challenger_f1 = compute_round_metrics(
+        challenger_window["y_true"].astype(str).to_numpy(),
+        challenger_window["y_pred"].astype(str).to_numpy(),
+    )["f1_macro"]
+    champion_f1 = compute_round_metrics(
+        champion_window["y_true"].astype(str).to_numpy(),
+        champion_window["y_pred"].astype(str).to_numpy(),
+    )["f1_macro"]
+    tags = {
+        "compare_mode": "same_test_months",
+        "compare_test_months": months,
+        "compare_challenger_f1_macro": f"{challenger_f1:.4f}",
+        "compare_champion_f1_macro": f"{champion_f1:.4f}",
+    }
+    scores = (
+        f"same test months {months}: macro-F1 {challenger_f1:.4f} "
+        f"vs champion {champion_f1:.4f}"
+    )
+    if not challenger_f1 >= champion_f1 + margin:
+        return Decision(KEEP, f"keep the champion: {scores} (margin +{margin})", tags)
+
+    if max_subgroup_drop is not None:
+        challenger_worst = worst_subgroup_f1(
+            challenger_window,
+            challenger_window["y_pred"].astype(str).to_numpy(),
+            min_subgroup_samples,
+        )
+        champion_worst = worst_subgroup_f1(
+            champion_window,
+            champion_window["y_pred"].astype(str).to_numpy(),
+            min_subgroup_samples,
+        )
+        for group_type, champion_score in champion_worst.items():
+            challenger_score = challenger_worst.get(group_type)
+            if challenger_score is None:
+                continue
+            tags[f"compare_worst_{group_type}_f1_macro"] = (
+                f"{challenger_score:.4f} vs {champion_score:.4f}"
+            )
+            if challenger_score < champion_score - max_subgroup_drop:
+                return Decision(
+                    KEEP,
+                    f"keep the champion: {scores}, but the worst {group_type} "
+                    f"macro-F1 drops from {champion_score:.4f} to {challenger_score:.4f}",
+                    tags,
+                )
+    return Decision(WIN, f"challenger wins: {scores}", tags)
+
+
+def same_window_fallback(client, challenger, champion, unseen_decision, **rule):
+    """Rule 4 for two MLflow versions; `unseen_decision` is kept when it can't run."""
+    challenger_months = client.get_run(challenger.run_id).data.params.get("test_months")
+    champion_months = client.get_run(champion.run_id).data.params.get("test_months")
+    if not challenger_months or challenger_months != champion_months:
+        unseen_decision.reason += (
+            f"; test months differ ({challenger_months} vs {champion_months}), "
+            "so the logged test windows can't be compared either"
+        )
+        return unseen_decision
+    try:
+        champion_window = load_test_window(client, champion.run_id)
+    except (MlflowException, OSError) as error:
+        unseen_decision.reason += (
+            f"; champion v{champion.version} has no test window to compare "
+            f"({type(error).__name__})"
+        )
+        return unseen_decision
+    challenger_window = load_test_window(client, challenger.run_id)
+    return decide_same_window(
+        challenger_window, champion_window, challenger_months, **rule
+    )
+
+
 def compare(
     challenger_version,
     champion_alias=PRODUCTION_ALIAS,
     model_name=None,
     client=None,
+    same_window_margin=DEFAULT_SAME_WINDOW_MARGIN,
     **rule,
 ):
     """Look up both versions in MLflow, decide, and tag the challenger version."""
@@ -301,6 +397,21 @@ def compare(
         decision = decide(
             window, lambda X: predict_isolated(champion_uri, X), end_month, **rule
         )
+        min_samples = rule.get("min_samples", DEFAULT_MIN_SAMPLES)
+        if int(decision.tags.get("compare_n_samples", 0)) < min_samples:
+            same_rule = {
+                k: v
+                for k, v in rule.items()
+                if k in ("max_subgroup_drop", "min_subgroup_samples")
+            }
+            decision = same_window_fallback(
+                client,
+                challenger,
+                champion,
+                decision,
+                margin=same_window_margin,
+                **same_rule,
+            )
         decision.tags["compare_champion_version"] = str(champion.version)
 
     tags = {
@@ -327,6 +438,13 @@ def main(argv=None):
         "(negative = non-inferiority)",
     )
     parser.add_argument(
+        "--same-window-margin",
+        type=float,
+        default=DEFAULT_SAME_WINDOW_MARGIN,
+        help="no unseen months: on the same test months the challenger needs "
+        "macro-F1 >= champion + this",
+    )
+    parser.add_argument(
         "--max-subgroup-drop",
         type=float,
         default=DEFAULT_MAX_SUBGROUP_DROP,
@@ -343,6 +461,7 @@ def main(argv=None):
         decision = compare(
             args.challenger_version,
             args.champion_alias,
+            same_window_margin=args.same_window_margin,
             min_samples=args.min_samples,
             margin=args.margin,
             max_subgroup_drop=None

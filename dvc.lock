@@ -31,8 +31,8 @@ stages:
       size: 7082
     - path: src/features/build_features.py
       hash: md5
-      md5: bb4fcf978c9d29920444e65371eb4714
-      size: 27937
+      md5: 5475f28fd0cf346fb4cce4dac4ca158e
+      size: 28591
     params:
       params.yaml:
         features:
@@ -48,5 +48,5 @@ stages:
       size: 24026
     - path: data/processed/features.parquet
       hash: md5
-      md5: 28f0d2e60e190b23ed35ccc6a8e374b4
-      size: 344931848
+      md5: 120d91639ee7c22d025657eee456f1f5
+      size: 405254502

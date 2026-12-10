@@ -32,7 +32,9 @@ def flights():
             "ORIGIN_CITY_NAME": ["New York, NY", "Los Angeles, CA"] * (n // 2),
             "DEST": ["LAX", "JFK"] * (n // 2),
             "DEST_CITY_NAME": ["Los Angeles, CA", "New York, NY"] * (n // 2),
+            "DAY_OF_WEEK": [1, 5] * (n // 2),
             "CRS_DEP_TIME": [900, 1700] * (n // 2),
+            "CRS_ARR_TIME": [1200, 2000] * (n // 2),
             "DISTANCE": [2475.0] * n,
             TARGET_COLUMN: [1, 2, 3, 1] * (n // 4),
         }

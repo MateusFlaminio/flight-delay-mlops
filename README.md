@@ -33,7 +33,7 @@ and production monitoring with Prometheus/Grafana. See
 | `src/models/` | `train.py` (training, quality gate, MLflow logging), `registry.py` (staging/production aliases) |
 | `src/monitoring/` | `drift_detection.py` (PSI / JS / KS), `evaluation.py` (delayed-label scoring per round, overall and per airline/origin), `exporter.py` (publishes both to Prometheus) |
 | `serving/` | FastAPI app (`app.py`), request schemas, per-flight request log, Dockerfile |
-| `training/` | Training container (Dockerfile + entrypoint: `dvc pull` → `dvc repro` → train) |
+| `training/` | Training container (Dockerfile + entrypoint: `dvc pull` of what training reads → train; no `dvc repro` on VM1) |
 | `infrastructure/vm1_tracking/` | MLflow + PostgreSQL compose stack, DVC worker, ingest/join scripts |
 | `infrastructure/vm2_production/` | Serving API + Prometheus + Grafana compose stack, dashboards, setup script |
 | `.github/workflows/` | CI → Delivery → Staging → Deployment pipelines |
