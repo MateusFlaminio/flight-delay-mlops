@@ -327,7 +327,7 @@ Detailed in [`dvc_live.md`](dvc_live.md).
 | Predicted-class mix vs training reference | `flight_delay_predictions_total`, reference gauge; recording rules in `prometheus/rules.yml` compute 15 min shares and a prediction PSI (≥ 30 predictions) | Grafana dashboard 1 |
 | Input feature drift | `src/monitoring/drift_detection.py`: PSI + JS on `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`; KS on `DISTANCE`, `CRS_DEP_TIME`, `CRS_ARR_TIME`; live rows only | `monitoring-jobs` writes `drift.json` every 15 min (last 7 days of logs); exporter → Grafana dashboard 2 |
 | Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with the live `/labels` on `(request_id, row_index)` (`delayed_labels.py`, `--live-labels`), or with a labels file on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME` (`--labels`, backtests); one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | `monitoring-jobs` scores yesterday's live labels once a day; MLflow; `rounds/round_<id>.json` → exporter → Grafana dashboard 3 (`flight_model_*`) |
-| Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 30) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; exporter → dashboard 3 (`flight_subgroup_*`) |
+| Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 200, as in `compare.py`) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; exporter → dashboard 3 (`flight_subgroup_*`) |
 
 ### Offline monitoring on VM2
 
@@ -452,16 +452,24 @@ evaluation already drop sandbox rows.
 | `HighServerErrorRate` | 5xx share of non-`/metrics` requests over 5 min > 5 %, with at least 0.1 req/s | 5m | critical | 1 in 20 failing batches breaks the evaluation client; the minimum rate stops 1 failure out of 2 requests from paging |
 | `PredictionDistributionShift` | live prediction PSI (recording rule, 15 min window, ≥ 30 predictions) > 0.2 | 15m | warning | PSI > 0.2 is the usual "major shift" cut-off, and it matches `DEFAULT_PSI_THRESHOLD` in `drift_detection.py` |
 | `FeatureDriftDetected` | `max by (feature) (flight_feature_drifted) == 1` | 30m | warning | The drift job runs every 15 min, so the feature has to drift in consecutive runs; one alert per feature, not per test |
-| `ModelF1DropVsReference` | reference test macro-F1 − round macro-F1 > 0.05, with ≥ 100 labelled flights | 0 | warning | A 5-point drop is beyond round-to-round noise at 100+ labels. Round metrics change only once per round, so `for` adds nothing |
-| `ModelF1BelowQualityGate` | round macro-F1 < 0.33, with ≥ 100 labelled flights | 0 | critical | The same floor as `MIN_F1_MACRO`, which every model has to pass in training. Below it, roll back or retrain |
-| `SubgroupF1Gap` | airline/origin macro-F1 more than 0.15 below the overall macro-F1 (groups already need ≥ 30 flights) | 0 | warning | Fairness: a carrier or airport that is served much worse than average. A relative gap stays meaningful as overall F1 moves |
-| `LowLabelCoverage` | `flight_model_label_coverage < 0.8` | 0 | warning | If under 80 % of released labels join to a logged prediction, the round's metrics aren't representative (logging or join bug) |
+| `ModelF1DropVsReference` | reference test macro-F1 − round macro-F1 > 0.05, with ≥ 2000 labelled flights, serving version only | 0 | warning | At 2000 flights macro-F1 noise is about ±0.01 (`compare.DEFAULT_MIN_SAMPLES`), so a 5-point drop is real; at 100 it was ±0.05, the size of the threshold. Round metrics change only once per round, so `for` adds nothing |
+| `ModelF1BelowQualityGate` | round macro-F1 < 0.33, with ≥ 2000 labelled flights, serving version only | 0 | critical | The same floor as `MIN_F1_MACRO`, which every model has to pass in training. Below it, roll back or retrain |
+| `SubgroupF1Gap` | airline/origin macro-F1 more than 0.15 below the overall macro-F1, for groups with ≥ 200 flights (`flight_subgroup_n_samples`), serving version only | 0 | warning | Fairness: a carrier or airport that is served much worse than average. A relative gap stays meaningful as overall F1 moves. The 200-flight floor (as in `compare.py`) is in the rule too, so a round run with a lower `--min-subgroup-samples` can't fire it: on 8 Dec, round 1 fired it for 13 small airports with 30+ flights |
+| `LowLabelCoverage` | `flight_model_label_coverage < 0.8`, serving version only | 0 | warning | If under 80 % of released labels join to a logged prediction, the round's metrics aren't representative (logging or join bug) |
 | `DriftJobStale` | last drift run > 45 min ago, or `drift.json` missing/unreadable | 10m | warning | 3 missed 15-min runs means drift monitoring is blind |
 | `MonitoringExporterDown` | `up{job="monitoring-exporter"} == 0` | 5m | warning | Without the exporter, every drift and performance alert silently stops |
 
 The reference for `ModelF1DropVsReference` is `flight_delay_model_reference_f1_macro{model_version}`.
 `serving-api` sets it from the loaded model's training run metric `test_f1_macro`, next to the
 reference prediction shares.
+
+**Serving version only.** `serving-api` also exports `flight_delay_model_info{model_version} 1` for
+the version it serves. Every round-based rule joins on it (`and on(model_version) …`):
+- a round for a retired version stays on dashboard 3, but it can't retrain the current model or
+  ask for its rollback;
+- on 8 Dec, round 1 scored v5 while v20 was serving, and its `SubgroupF1Gap` started workflow 5.
+
+After a deploy, the old container's series goes stale within 5 minutes.
 
 **Demonstration and tests.** `prometheus/tests/alerts_test.yml` feeds synthetic series to
 each rule with promtool. It checks that the alert fires above its threshold (after its `for`)

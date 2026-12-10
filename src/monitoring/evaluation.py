@@ -79,8 +79,9 @@ JOIN_KEYS = [
 # Subgroups monitored for localized degradation: group_type -> column in the joined rows.
 # The keys are what a metrics exporter publishes as the group_type label.
 SUBGROUP_COLUMNS = {"airline": "OP_UNIQUE_CARRIER", "origin": "ORIGIN"}
-# Below this many labelled flights a group's scores are too noisy to act on
-DEFAULT_MIN_SUBGROUP_SAMPLES = 30
+# Below this many labelled flights a group's scores are too noisy to act on (the same
+# floor as compare.py and the SubgroupF1Gap alert)
+DEFAULT_MIN_SUBGROUP_SAMPLES = 200
 
 
 def _filter_live_rows(df: pd.DataFrame) -> pd.DataFrame:

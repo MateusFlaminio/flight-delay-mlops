@@ -229,13 +229,25 @@ tests:
   - name: round performance alerts
     interval: 1m
     input_series:
-      # v3: test F1 0.50, round F1 0.40 on 500 labels -> 0.10 drop
+      # Versions 3-6 are "serving" (the rules only judge versions the API exports in
+      # flight_delay_model_info); v7 is retired: it has round metrics but no model_info.
+      - series: 'flight_delay_model_info{job="serving-api", model_version="3"}'
+        values: "1x5"
+      - series: 'flight_delay_model_info{job="serving-api", model_version="4"}'
+        values: "1x5"
+      - series: 'flight_delay_model_info{job="serving-api", model_version="5"}'
+        values: "1x5"
+      - series: 'flight_delay_model_info{job="serving-api", model_version="6"}'
+        values: "1x5"
+      - series: 'flight_delay_model_info{job="serving-api", model_version="8"}'
+        values: "1x5"
+      # v3: test F1 0.50, round F1 0.40 on 5000 labels -> 0.10 drop
       - series: 'flight_delay_model_reference_f1_macro{job="serving-api", model_version="3"}'
         values: "0.5x5"
       - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="3"}'
         values: "0.4x5"
       - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="3"}'
-        values: "500x5"
+        values: "5000x5"
       - series: 'flight_model_label_coverage{job="monitoring-exporter", model_version="3"}'
         values: "0.6x5"
       # v4: within 0.05 of its reference, full coverage -> silent
@@ -244,7 +256,7 @@ tests:
       - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="4"}'
         values: "0.48x5"
       - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="4"}'
-        values: "500x5"
+        values: "5000x5"
       - series: 'flight_model_label_coverage{job="monitoring-exporter", model_version="4"}'
         values: "0.95x5"
       # v5: terrible but only 50 labels -> too few to alert on
@@ -254,18 +266,50 @@ tests:
         values: "0.3x5"
       - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="5"}'
         values: "50x5"
+      # v8: also terrible, 1000 labels: still under the 2000-flight floor -> silent
+      - series: 'flight_delay_model_reference_f1_macro{job="serving-api", model_version="8"}'
+        values: "0.6x5"
+      - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="8"}'
+        values: "0.3x5"
+      - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="8"}'
+        values: "1000x5"
       # v6: below the 0.33 quality gate (no reference loaded -> no drop alert)
       - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="6"}'
         values: "0.3x5"
       - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="6"}'
-        values: "200x5"
-      # v3 subgroups vs overall 0.40: AA is 0.20 below, DL only 0.05
+        values: "2000x5"
+      # v7 (retired, the 8 Dec round-1 case): below the gate, a big drop, low coverage
+      # and a big subgroup gap, but no longer served -> nothing fires
+      - series: 'flight_delay_model_reference_f1_macro{job="serving-api", model_version="7"}'
+        values: "0.6x5"
+      - series: 'flight_model_f1_macro{job="monitoring-exporter", model_version="7"}'
+        values: "0.3x5"
+      - series: 'flight_model_n_samples{job="monitoring-exporter", model_version="7"}'
+        values: "5000x5"
+      - series: 'flight_model_label_coverage{job="monitoring-exporter", model_version="7"}'
+        values: "0.5x5"
+      - series: 'flight_subgroup_f1_macro{job="monitoring-exporter", model_version="7", group_type="airline", group_value="AA"}'
+        values: "0.05x5"
+      - series: 'flight_subgroup_n_samples{job="monitoring-exporter", model_version="7", group_type="airline", group_value="AA"}'
+        values: "1000x5"
+      # v3 subgroups vs overall 0.40: AA is 0.20 below (300 flights), DL only 0.05,
+      # FNT is 0.30 below but on 100 flights (too few), JFK is not below 0.25
       - series: 'flight_subgroup_f1_macro{job="monitoring-exporter", model_version="3", group_type="airline", group_value="AA"}'
         values: "0.2x5"
+      - series: 'flight_subgroup_n_samples{job="monitoring-exporter", model_version="3", group_type="airline", group_value="AA"}'
+        values: "300x5"
       - series: 'flight_subgroup_f1_macro{job="monitoring-exporter", model_version="3", group_type="airline", group_value="DL"}'
         values: "0.35x5"
+      - series: 'flight_subgroup_n_samples{job="monitoring-exporter", model_version="3", group_type="airline", group_value="DL"}'
+        values: "300x5"
+      - series: 'flight_subgroup_f1_macro{job="monitoring-exporter", model_version="3", group_type="origin", group_value="FNT"}'
+        values: "0.1x5"
+      - series: 'flight_subgroup_n_samples{job="monitoring-exporter", model_version="3", group_type="origin", group_value="FNT"}'
+        values: "100x5"
       - series: 'flight_subgroup_f1_macro{job="monitoring-exporter", model_version="3", group_type="origin", group_value="JFK"}'
         values: "0.26x5"
+      - series: 'flight_subgroup_n_samples{job="monitoring-exporter", model_version="3", group_type="origin", group_value="JFK"}'
+        values: "300x5"
     alert_rule_test:
       - eval_time: 1m
         alertname: ModelF1DropVsReference
@@ -301,7 +345,7 @@ tests:
               group_value: AA
             exp_annotations:
               summary: "airline AA is served much worse than average"
-              description: "Macro-F1 for airline=AA (model v3) is 0.200, more than 0.15 below the overall macro-F1."
+              description: "Macro-F1 for airline=AA (model v3, 200+ flights) is 0.200, more than 0.15 below the overall macro-F1."
               action: "Review the subgroup on dashboard 3; check for drift in that carrier/airport and whether it is under-represented in training."
       - eval_time: 1m
         alertname: LowLabelCoverage

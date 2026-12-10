@@ -13,6 +13,13 @@
 # (section 8, "Alerting"). Unit tests: tests/alerts_test.yml (`promtool test rules`),
 # run by the alert-rules job in .github/workflows/1_continuous_integration.yml.
 # Sandbox traffic (mode="sandbox") never feeds an alert.
+#
+# Round-based performance alerts only judge the model version the API serves now
+# (flight_delay_model_info), so a round for a retired version can neither retrain nor
+# "roll back" the current one. They also need enough labelled flights for the score to
+# be more than noise: 2000 per model (compare.DEFAULT_MIN_SAMPLES, about +-0.01 macro-F1)
+# and 200 per subgroup (compare.DEFAULT_MIN_SUBGROUP_SAMPLES). They have no `for:`:
+# round gauges are step functions that stay set until the next round.
 
 groups:
   - name: flight_delay_serving
@@ -90,7 +97,9 @@ groups:
             max by (model_version) (flight_model_f1_macro)
           ) > 0.05
           and on(model_version)
-          max by (model_version) (flight_model_n_samples) >= 100
+          max by (model_version) (flight_model_n_samples) >= 2000
+          and on(model_version)
+          max by (model_version) (flight_delay_model_info{job="serving-api"})
         labels:
           severity: warning
           component: performance
@@ -103,7 +112,9 @@ groups:
         expr: |
           max by (model_version) (flight_model_f1_macro) < 0.33
           and on(model_version)
-          max by (model_version) (flight_model_n_samples) >= 100
+          max by (model_version) (flight_model_n_samples) >= 2000
+          and on(model_version)
+          max by (model_version) (flight_delay_model_info{job="serving-api"})
         labels:
           severity: critical
           component: performance
@@ -117,16 +128,23 @@ groups:
           flight_subgroup_f1_macro
           < on(model_version) group_left()
           (max by (model_version) (flight_model_f1_macro) - 0.15)
+          and on(model_version, group_type, group_value)
+          flight_subgroup_n_samples >= 200
+          and on(model_version)
+          max by (model_version) (flight_delay_model_info{job="serving-api"})
         labels:
           severity: warning
           component: performance
         annotations:
           summary: "{{ $labels.group_type }} {{ $labels.group_value }} is served much worse than average"
-          description: "Macro-F1 for {{ $labels.group_type }}={{ $labels.group_value }} (model v{{ $labels.model_version }}) is {{ $value | printf \"%.3f\" }}, more than 0.15 below the overall macro-F1."
+          description: "Macro-F1 for {{ $labels.group_type }}={{ $labels.group_value }} (model v{{ $labels.model_version }}, 200+ flights) is {{ $value | printf \"%.3f\" }}, more than 0.15 below the overall macro-F1."
           action: "Review the subgroup on dashboard 3; check for drift in that carrier/airport and whether it is under-represented in training."
 
       - alert: LowLabelCoverage
-        expr: max by (model_version) (flight_model_label_coverage) < 0.8
+        expr: |
+          max by (model_version) (flight_model_label_coverage) < 0.8
+          and on(model_version)
+          max by (model_version) (flight_delay_model_info{job="serving-api"})
         labels:
           severity: warning
           component: performance

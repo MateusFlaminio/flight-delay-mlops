@@ -105,23 +105,34 @@ Round 1 was built by hand (`architecture.md` §8, 390 label requests, v5 macro-F
   before then must be backfilled by hand.
 - **Late labels:** a label that arrives more than a day after the previous one counts in the
   round of the day it arrives.
-- **Alert sensitivity:** the performance alerts themselves are still too sensitive (below).
 
-### P1: Performance alerts can trigger retraining from noisy or stale rounds
-**What happened on 8 Dec 2026.** Round 1 scored v5, the production model before that day's deploy; v20 was already serving.
+### ~~P1: Performance alerts can trigger retraining from noisy or stale rounds~~ (done 10 Dec 2026)
+**What happened on 8 Dec 2026.** Round 1 scored v5, the production model before that day's deploy,
+while v20 was already serving.
 - `SubgroupF1Gap` fired straight away for 13 small origin airports (FNT, LCK, RFD, …).
 - The alert webhook then started workflow 5 on `main`.
 
 **Causes:**
-- `SubgroupF1Gap` has no `for:`, so a single exported round fires it.
-- **Subgroups count from 30 flights** (`--min-subgroup-samples`, default 30). At that size, macro-F1 for a small airport is mostly noise, and with hundreds of airports some always fall 0.15 below the average.
-- **No check on the serving model.** The performance alerts (`SubgroupF1Gap`, `ModelF1DropVsReference`, `ModelF1BelowQualityGate`) group by `model_version`, but don't check that it is the version serving now. A round for a retired model can therefore retrain or "roll back" the current one.
+- the rules didn't check that the scored version is the one serving;
+- subgroups counted from 30 flights;
+- the model-level rules needed only 100 flights, where macro-F1 noise (±0.05) is as large as
+  their threshold.
 
 **Fix:**
-- raise `--min-subgroup-samples` to 200, the same floor `compare.py` uses;
-- or only alert on subgroups with `flight_subgroup_n_samples >= 200` in the rule;
-- restrict the retraining alerts to the model version in `flight_delay_model_reference_f1_macro`, which the API exports for the version it serves;
-- update the promtool tests in `prometheus/tests/alerts_test.yml`.
+- **API:** exports `flight_delay_model_info{model_version} 1` for the version it serves.
+  `ModelF1DropVsReference`, `ModelF1BelowQualityGate`, `SubgroupF1Gap` and `LowLabelCoverage`
+  join on it, so a retired version's round can neither retrain nor "roll back" the current model.
+- **Model-level rules:** need ≥ 2000 labelled flights (`compare.DEFAULT_MIN_SAMPLES`, about
+  ±0.01).
+- **`SubgroupF1Gap`:** needs `flight_subgroup_n_samples >= 200` in the rule.
+  `--min-subgroup-samples` now defaults to 200 (`compare.py`'s floor), and `monitoring-jobs` passes
+  200 too.
+- **promtool tests:**
+  - a retired version that would trip every rule stays silent;
+  - a 1000-flight round and a 100-flight subgroup are silent;
+  - a mutation check confirmed that the cases fail without the filters.
+- **No `for:`.** Round gauges are step functions that stay set until the next round, so `for:` only
+  delays the same decision. The sample floors are what remove the noise.
 
 ### P2: Monitoring jobs load every request log into memory
 - **The problem:** `evaluation.load_request_logs` reads all `requests-*.jsonl` into one DataFrame before dropping sandbox rows.

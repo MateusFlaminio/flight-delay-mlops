@@ -114,10 +114,44 @@ def test_load_model_loads_resolved_version_once(monkeypatch) -> None:
             for sample in metric.samples
         }
         assert reference_f1 == {"7": 0.48}
+        assert model_info() == {"7": 1.0}
     finally:
         for label in ("on_time", "moderate_delay", "severe_delay"):
             serving_app.PREDICTION_REFERENCE_SHARE.remove(label)
         serving_app.MODEL_REFERENCE_F1.clear()
+        serving_app.MODEL_INFO.clear()
+
+
+def model_info() -> dict[str, float]:
+    return {
+        sample.labels["model_version"]: sample.value
+        for metric in serving_app.MODEL_INFO.collect()
+        for sample in metric.samples
+    }
+
+
+def test_model_info_is_set_without_a_reference_f1(monkeypatch) -> None:
+    # the alerts' serving-version filter must not depend on test_f1_macro existing
+    client = SimpleNamespace(
+        get_model_version_by_alias=lambda name, alias: SimpleNamespace(
+            version="9", run_id=None
+        ),
+    )
+    monkeypatch.setattr(
+        serving_app,
+        "mlflow",
+        SimpleNamespace(
+            set_tracking_uri=Mock(),
+            MlflowClient=lambda: client,
+            pyfunc=SimpleNamespace(load_model=Mock(return_value=object())),
+        ),
+    )
+
+    try:
+        serving_app.load_model()
+        assert model_info() == {"9": 1.0}
+    finally:
+        serving_app.MODEL_INFO.clear()
 
 
 def test_model_ready_resets_after_lifespan_shutdown(monkeypatch) -> None:

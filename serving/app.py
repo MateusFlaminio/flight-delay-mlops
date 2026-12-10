@@ -53,6 +53,12 @@ MODEL_REFERENCE_F1 = Gauge(
     ["model_version"],
 )
 
+MODEL_INFO = Gauge(
+    "flight_delay_model_info",
+    "Model version the API serves (always 1); alerts only act on rounds for it",
+    ["model_version"],
+)
+
 MODEL_READY = Gauge(
     "flight_delay_model_ready",
     "Whether the ML model is loaded and ready for inference (1=ready, 0=not ready)",
@@ -138,6 +144,7 @@ def load_model() -> tuple[Any, str]:
         total = sum(shares.values())
         for label, value in shares.items():
             PREDICTION_REFERENCE_SHARE.labels(predicted_class=label).set(value / total)
+    MODEL_INFO.labels(model_version=str(mv.version)).set(1)
     if "test_f1_macro" in run_metrics:
         MODEL_REFERENCE_F1.labels(model_version=str(mv.version)).set(
             float(run_metrics["test_f1_macro"])
