@@ -394,6 +394,31 @@ def test_classify_invalid_flight_fields_return_422(field: str, value: object) ->
     assert response.status_code == 422
 
 
+def test_classify_bad_date_in_batch_names_the_instance() -> None:
+    good, bad = valid_flight_record(), valid_flight_record()
+    bad["FL_DATE"] = "2024-02-30"
+    bts = {**valid_flight_record(), "FL_DATE": "1/15/2024 12:00:00 AM"}
+
+    response = post_classify(
+        FakeModel([1, 1, 1]),
+        {"request_id": "classify-request", "instances": [good, bts, bad]},
+    )
+
+    assert response.status_code == 422
+    assert "index 2" in response.json()["detail"][0]["msg"]
+
+
+def test_classify_accepts_iso_and_bts_dates_in_one_batch() -> None:
+    bts = {**valid_flight_record(), "FL_DATE": "1/15/2024 12:00:00 AM"}
+
+    response = post_classify(
+        FakeModel([1, 1]),
+        {"request_id": "classify-request", "instances": [valid_flight_record(), bts]},
+    )
+
+    assert response.status_code == 200
+
+
 def test_classify_without_model_returns_503() -> None:
     response = post_classify(
         None, {"request_id": "classify-request", "instances": [valid_flight_record()]}
