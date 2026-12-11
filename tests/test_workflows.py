@@ -184,10 +184,48 @@ def test_training_container_pulls_the_live_data_strictly():
     # A pointer whose data isn't on R2 must fail the run, not train without live data
     lines = (ROOT / "training/entrypoint.sh").read_text().splitlines()
     strict = next(i for i, line in enumerate(lines) if "dvc pull data/joined" in line)
-    general = next(i for i, line in enumerate(lines) if "dvc pull --run-cache" in line)
     assert "--allow-missing" not in lines[strict]
-    assert strict < general
     assert any("-f data/joined.dvc" in line for line in lines[:strict])
+
+
+def test_training_container_pulls_only_what_training_reads():
+    # VM1 has ~3 GB of free disk and a 3 GB container: no full pull, no `dvc repro`
+    # (build_features alone needs ~9 GB of RAM), only the data train.py reads
+    commands = [
+        line.strip()
+        for line in (ROOT / "training/entrypoint.sh").read_text().splitlines()
+        if line.strip().startswith("dvc ")
+    ]
+    pulls = [c for c in commands if c.startswith("dvc pull")]
+    assert pulls == [
+        "dvc pull data/processed/flights_clean.parquet",
+        "dvc pull data/joined",
+    ]
+    assert not any(c.startswith("dvc repro") for c in commands)
+    train = (ROOT / "src/models/train.py").read_text()
+    assert 'DATA_PATH = ROOT / "data/processed/flights_clean.parquet"' in train
+
+
+def test_ci_fails_a_stale_dvc_lock():
+    ci = yaml.safe_load(
+        (ROOT / ".github/workflows/1_continuous_integration.yml").read_text()
+    )
+    runs = [step.get("run", "") for step in ci["jobs"]["lint"]["steps"]]
+    assert any(".github/scripts/check_dvc_lock.py" in run for run in runs)
+
+
+def test_vm_workflows_prune_old_images():
+    # Every run pulls images tagged with a new SHA; without pruning they fill the disk
+    for name in (
+        "2_continuous_delivery",
+        "3_continuous_staging",
+        "4_continuous_deployment",
+        "5_continuous_training",
+    ):
+        workflow = yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
+        last = next(iter(workflow["jobs"].values()))["steps"][-1]
+        assert last["if"] == "always()"
+        assert "docker image prune" in last["run"]
 
 
 def test_ct_summary_reports_the_live_rows(ct):

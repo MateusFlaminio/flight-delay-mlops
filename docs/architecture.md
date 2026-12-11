@@ -101,8 +101,9 @@ the first step of the model pipeline, so it is fit on training data only.
 | Group | Features | Learned in `fit`? |
 | ----- | -------- | ----------------- |
 | Departure time | `DEP_MINUTE`, `DEP_HOUR`, `DEP_SIN`, `DEP_COS` | no |
+| Arrival time | `ARR_MINUTE`, `ARR_HOUR`, `ARR_SIN`, `ARR_COS` | no |
 | Distance | `DISTANCE` | no |
-| Calendar | `DAY`, `DAY_SIN`, `DAY_COS`, `MONTH`, `MONTH_SIN`, `MONTH_COS` | no |
+| Calendar | `DAY_OF_WEEK`, `DAY_OF_WEEK_SIN`, `DAY_OF_WEEK_COS`, `DAY`, `DAY_SIN`, `DAY_COS`, `MONTH`, `MONTH_SIN`, `MONTH_COS` | no |
 | Airport traffic | `ORIGIN_TRAFFIC`, `DEST_TRAFFIC` (share of training flights) | yes — unseen airport → 0 |
 | Categoricals | `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, `ORIGIN_STATE`, `DEST_STATE` (integer codes, alphabetical) | yes — unseen value → −1 |
 
@@ -128,13 +129,19 @@ CSV report (`date_time_problems.csv`) if any are malformed.
      learns what the API sees now.
    - The feature steps also see a **uniform sample of `history_rows` (1M) older flights**,
      so the delay history covers earlier months and last year's same month.
-   - **Why:** VM1 has 4 GB of RAM. The classifier holds a float64 copy of all 47 features
-     (≈1 GB per 1M rows); the full 11.5M training rows would need about 11 GB. With
-     samples, the measured macro-F1 matched the full-data run.
-4. **Pipeline.** `FeatureUnion(FlightFeatures, DelayHistoryFeatures)` →
-   `HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, class_weight="balanced")`.
-   `DelayHistoryFeatures` adds recency-weighted, smoothed delay rates per airline, airport,
-   route, scheduled flight and hour, from months strictly before the flight's own month.
+   - **Why:** VM1 has 4 GB of RAM and the training container 3 GB. A full run on 1M rows
+     peaks at about 3.8 GB locally, 2M rows at 4.6 GB. The newest rows beat rows spread
+     over the year (2023-10..12: 0.367 vs 0.358), and with the decision weights 2M rows
+     didn't beat 1M (0.379 vs 0.384).
+4. **Pipeline.** `FeatureUnion(FlightFeatures, DelayHistoryFeatures)` (25 + 23 features) →
+   `ClassWeightedClassifier(LGBMClassifier(n_estimators=500, learning_rate=0.05,
+   num_leaves=63, class_weight="balanced"))`. `DelayHistoryFeatures` adds recency-weighted,
+   smoothed delay rates per airline, airport, airline + airport and hour, from months
+   strictly before the flight's own month. **Decision weights** (`src/models/decision.py`):
+   before the main fit, a model trained without the newest month predicts it, and per-class
+   weights on the probabilities are tuned for macro-F1 on it (balanced training predicts the
+   delay classes too often). 2023-10..12: macro-F1 0.367 → 0.384. Logged as
+   `decision_weight_<class>`; the refit reuses them.
    **Evaluation** on the test months, predicted in chunks: macro-F1 (main metric), accuracy,
    per-class precision / recall / F1, and predicted-class shares.
 5. Log to MLflow: params, data split info, metrics, classification report, confusion
@@ -187,18 +194,23 @@ plus HTTP request count / latency histograms from `prometheus-fastapi-instrument
 
 ## 6. CI/CD
 
-Workflows are chained with `workflow_run`; each later stage checks out the exact
-commit (`head_sha`) the earlier one built.
+Workflow 2 follows workflow 1 through `workflow_run`. Workflows 3 and 4 are dispatched by the previous stage with
+`workflow_dispatch`, and receive the commit as an input. Each later stage checks out the exact commit the earlier
+one built.
+
+`workflow_run` runs are listed under the default branch (`dev`) in the Actions UI, even when they build `main`.
+The branch actually built is in their `SOURCE_BRANCH` / `SOURCE_SHA` env.
 
 | # | Workflow | Runner | Steps | Result |
 | - | -------- | ------ | ----- | ------ |
 | 1 | Continuous Integration | GitHub-hosted | Ruff check + format check → pytest → build/push `training` and `serving` images (`:<sha>`, push skipped on PRs) | Tested images in GHCR |
-| 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` incl. `data/joined` → `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
+| 2 | Continuous Delivery | VM1 | Copy VM1's committed `data/joined.dvc` pointer; run training container (`dvc pull` of `flights_clean.parquet` + `data/joined`, no `dvc repro` → `train --stage`, row budget from `params.yaml`, `--memory=3g`); start serving with `MODEL_ALIAS=staging`; `/health` + sandbox `/classify` | New model `@staging`, image `serving:staging` |
 | 3 | Continuous Staging | VM1 | Start serving `:<sha>` against `@staging`; health + inference checks; on `main` only: `registry --from-alias staging` | Model `@production` (main only) |
-| 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; `docker compose pull/up serving-api`; health + live `/classify` check | Production API updated |
+| 4 | Continuous Deployment | VM2 (main only) | Tag `serving:<sha>` as `:production`; check `INFERENCE_DATA_DIR`; `docker compose pull/up` of the API, `monitoring-jobs`, exporter, alert webhook, Alertmanager, Prometheus and Grafana; recreate the API (new `@production`); restart Prometheus/Alertmanager/Grafana (rules and provisioning); `/health` + sandbox `/classify` check | Production stack updated |
 
 Concurrency groups (`vm1-staging`, `vm2-production`) prevent overlapping runs on
-the same VM. `dev` exercises stages 1–3 without touching production.
+the same VM. `dev` exercises stages 1–3 without touching production. Hosts, crons and operational checks:
+[`operations.md`](operations.md).
 
 ### Continuous training (workflow 5)
 
@@ -262,8 +274,13 @@ so it can't be scored on them fairly. Instead:
   flights.
 - **Win:** at least **2 000** such flights, macro-F1 **no more than 0.01 lower** than the
   champion's (`--margin -0.01`), and the worst airline / origin subgroup macro-F1 (groups with
-  ≥ 200 flights) no more than **0.02** lower than the champion's. Otherwise, including "no new
-  months" (a retrain on the same data), the champion is kept.
+  ≥ 200 flights) no more than **0.02** lower than the champion's.
+- **No new months** (fewer than 2 000 such flights): if both runs logged a test window over the
+  **same months**, compare those windows instead. Each holds a pre-refit model's predictions
+  with the same data cutoff, so it is like for like; this is how a code change is judged. The
+  challenger needs macro-F1 **≥ champion + 0.005** (`--same-window-margin`; a data update alone
+  moves it ~0.004) and the same subgroup check, so a retrain on the same data can't win by
+  noise. Different months or no champion window keep the champion.
 
 The rule is **non-inferiority**, not "must be better". The pre-refit model never saw the test
 window, which is the newest months. After a new round, it has learned from *less* recent data
@@ -321,20 +338,34 @@ Detailed in [`dvc_live.md`](dvc_live.md).
 | API health, throughput, latency, 5xx | instrumentator + `flight_delay_model_ready` | Grafana dashboard 1 |
 | Predicted-class mix vs training reference | `flight_delay_predictions_total`, reference gauge; recording rules in `prometheus/rules.yml` compute 15 min shares and a prediction PSI (≥ 30 predictions) | Grafana dashboard 1 |
 | Input feature drift | `src/monitoring/drift_detection.py`: PSI + JS on `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`; KS on `DISTANCE`, `CRS_DEP_TIME`, `CRS_ARR_TIME`; live rows only | `monitoring-jobs` writes `drift.json` every 15 min (last 7 days of logs); exporter → Grafana dashboard 2 |
-| Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with labels on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME`; one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | MLflow; `rounds/round_<id>.json` → exporter → Grafana dashboard 3 (`flight_model_*`) |
-| Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 30) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; exporter → dashboard 3 (`flight_subgroup_*`) |
+| Model performance per round | `src/monitoring/evaluation.py`: joins per-flight request logs with the live `/labels` on `(request_id, row_index)` (`delayed_labels.py`, `--live-labels`), or with a labels file on `FL_DATE, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME` (`--labels`, backtests); one MLflow run per model version in `production_monitoring`; `label_coverage` flags broken joins | `monitoring-jobs` scores yesterday's live labels once a day; MLflow; `rounds/round_<id>.json` → exporter → Grafana dashboard 3 (`flight_model_*`) |
+| Subgroup performance | `compute_subgroup_metrics` in `evaluation.py`: Macro-F1, accuracy, macro recall and per-class recall per airline (`OP_UNIQUE_CARRIER`) and origin airport (`ORIGIN`), only for groups with at least `--min-subgroup-samples` (default 200, as in `compare.py`) scored flights | `subgroups` list per model in the `--output-metrics` JSON (keys `group_type` / `group_value` match the Prometheus labels); `subgroups_round_<id>.json` artifact plus `subgroup_<type>_f1_macro_min` / `_count` in MLflow; exporter → dashboard 3 (`flight_subgroup_*`) |
 
 ### Offline monitoring on VM2
 
 ```
-request_logs ─► monitoring-jobs (drift every 15 min) ─► monitoring_data:/drift.json ─┐
-labels file ─► docker exec monitoring-jobs … evaluation ─► monitoring_data:/rounds/ ─┤
-                                                         monitoring-exporter :9101 ◄─┘ ◄── Prometheus ◄── Grafana 2 & 3
+request_logs ─► monitoring-jobs (drift every 15 min) ──────► monitoring_data:/drift.json ─┐
+POST /labels ─► request_logs/labels-<day>.jsonl ─► monitoring-jobs                          │
+                (evaluation of yesterday, once a day) ──────► monitoring_data:/rounds/ ────┤
+                                                              monitoring-exporter :9101 ◄──┘ ◄── Prometheus ◄── Grafana 2 & 3
 ```
 
 - `monitoring-jobs`, `monitoring-exporter` and `alert-webhook-logger` run the same image as `serving-api`, and workflow 4 deploys them (and restarts Prometheus, Alertmanager and Grafana to load rule, routing and provisioning changes).
   They share the named volume `monitoring_data`. It's a named volume rather than a bind mount because the
   runner's checkout (`git clean -ffdx`) would delete git-ignored files under `data/`.
+- **Reading the request logs** (about 150 MB a day, mostly sandbox) goes through
+  `src/monitoring/request_logs.py`:
+  - the lines are streamed, and sandbox lines are dropped before they are parsed;
+  - only the fields a job needs are kept, and the DataFrame is built column by column;
+  - drift keeps 7 columns of the live rows. Evaluation (`--labels`) keeps the live rows.
+    `--live-labels` keeps only the labelled requests.
+- **Retention:**
+  - on each pass, `monitoring-jobs` first gzips the days older than
+    `REQUEST_LOG_COMPRESS_AFTER_DAYS` (default 8, above the 7-day drift window and the label
+    lookback) in place, as `requests-<day>.jsonl.gz`. Every reader accepts both forms;
+  - `REQUEST_LOG_DELETE_AFTER_DAYS` (default 0 = never) deletes old days for good;
+  - today's file, which the API appends to, is never touched. So `monitoring-jobs` mounts
+    `request_logs` read-write.
 - `src/monitoring/exporter.py` re-reads the files on every scrape and holds no state. If a file is missing or broken,
   `flight_monitoring_source_up{source="drift"|"evaluation"}` drops to 0. The "Monitoring Pipeline Freshness"
   row on dashboards 2 and 3 shows that value, plus the age of the last drift run and evaluation.
@@ -355,7 +386,51 @@ uv run python -m src.monitoring.drift_detection --save-reference-sample referenc
 docker cp reference_sample.parquet flight-delay-monitoring-jobs:/data/monitoring/reference_sample.parquet
 ```
 
-**Per round**, once labels are released:
+**Daily rounds from the live labels** (automatic). `POST /labels` writes its batch log for VM1
+(`active_labels.jsonl`, unchanged) and also a copy, `labels-<UTC day>.jsonl` (`request_id`, `mode`,
+`labels`), next to the request logs in `REQUEST_LOG_DIR`. On every 15-min pass, after drift,
+`monitoring-jobs`:
+1. takes each of the last `EVAL_CATCHUP_DAYS` finished UTC days (default 7), **oldest first**, as a
+   round, `round_id` = the date. It skips a day if `monitoring_data:/rounds_done/<day>` exists or
+   there is no `labels-<day>.jsonl`. So a day missed at midnight (container down, MLflow down all
+   day) is still scored on a later pass;
+2. asks the API's `/health` for the serving `model_version`. Only flights that version served are
+   scored, so a round never judges (and alerts on) a retired model. If the API doesn't answer, it
+   scores every version;
+3. runs `evaluation --live-labels /data/request_logs --date <day>`:
+   - `delayed_labels.py` drops sandbox labels and keeps a request's last post;
+   - it **streams** the request logs from 7 days (`--lookback-days`) before the first label and
+     keeps only the labelled requests' live rows, so memory stays small;
+   - it matches each label to its prediction on `(request_id, row_index)` and scores it with
+     `evaluate_joined_round`. Subgroups need `EVAL_MIN_SUBGROUP_SAMPLES` flights (default 200,
+     like `compare.py`);
+4. writes `rounds/round_<day>.json` and the marker `rounds_done/<day>` (also when no label was
+   live). A failed day leaves no marker, and the pass **stops there**: it and the later days are
+   retried on the next pass. The exporter shows the round evaluated last, so an older day must
+   never be scored after a newer one (it would bring back a stale round). A day that keeps
+   failing holds the later ones back until it leaves the window, loudly in `docker logs`.
+
+Labels that arrive more than a day late (on a day already scored) count in the round of the day
+they arrived.
+
+**Backfill** (labels from before this change, or a lost day): the batch logs have the same fields,
+so score a file directly. Run it in a memory-capped throwaway container, not next to the API:
+
+```bash
+docker run --rm --memory=1500m --network vm2_production_mlops_network \
+  -e MLFLOW_TRACKING_URI -e GIT_PYTHON_REFRESH=quiet \
+  -v vm2_production_request_logs:/data/request_logs:ro \
+  -v vm2_production_monitoring_data:/data/monitoring \
+  -v "$PWD/serving/data/inference/ready:/labels:ro" \
+  <serving image> python -m src.monitoring.evaluation --round-id backfill-1 \
+  --live-labels /labels/labels_<stamp>.jsonl --log-dir /data/request_logs \
+  --output-metrics /data/monitoring/rounds/round_backfill-1.json
+```
+
+VM1 `data/joined/` files work the same way after a `dvc pull`. `--lookback-days` widens the window
+if the predictions are older than a week.
+
+**Per round from a labels file** (backtests: flights you sent yourself with their known class):
 
 ```bash
 docker exec flight-delay-monitoring-jobs mkdir -p /data/monitoring/labels  # docker cp needs it
@@ -364,6 +439,13 @@ docker exec flight-delay-monitoring-jobs python -m src.monitoring.evaluation --r
   --labels /data/monitoring/labels/labels_round3.csv --log-dir /data/request_logs \
   --output-metrics /data/monitoring/rounds/round_3.json
 ```
+
+`--labels` streams every request log but keeps only the live rows. That's about 400 k flights
+after the first 11 days on VM2, so run it in a memory-capped throwaway container as above rather
+than with `docker exec`.
+
+A new round can fire the performance alerts at once, and with them alert-triggered retraining
+(see `improvements.md`).
 
 ### Alerting
 
@@ -400,16 +482,24 @@ evaluation already drop sandbox rows.
 | `HighServerErrorRate` | 5xx share of non-`/metrics` requests over 5 min > 5 %, with at least 0.1 req/s | 5m | critical | 1 in 20 failing batches breaks the evaluation client; the minimum rate stops 1 failure out of 2 requests from paging |
 | `PredictionDistributionShift` | live prediction PSI (recording rule, 15 min window, ≥ 30 predictions) > 0.2 | 15m | warning | PSI > 0.2 is the usual "major shift" cut-off, and it matches `DEFAULT_PSI_THRESHOLD` in `drift_detection.py` |
 | `FeatureDriftDetected` | `max by (feature) (flight_feature_drifted) == 1` | 30m | warning | The drift job runs every 15 min, so the feature has to drift in consecutive runs; one alert per feature, not per test |
-| `ModelF1DropVsReference` | reference test macro-F1 − round macro-F1 > 0.05, with ≥ 100 labelled flights | 0 | warning | A 5-point drop is beyond round-to-round noise at 100+ labels. Round metrics change only once per round, so `for` adds nothing |
-| `ModelF1BelowQualityGate` | round macro-F1 < 0.33, with ≥ 100 labelled flights | 0 | critical | The same floor as `MIN_F1_MACRO`, which every model has to pass in training. Below it, roll back or retrain |
-| `SubgroupF1Gap` | airline/origin macro-F1 more than 0.15 below the overall macro-F1 (groups already need ≥ 30 flights) | 0 | warning | Fairness: a carrier or airport that is served much worse than average. A relative gap stays meaningful as overall F1 moves |
-| `LowLabelCoverage` | `flight_model_label_coverage < 0.8` | 0 | warning | If under 80 % of released labels join to a logged prediction, the round's metrics aren't representative (logging or join bug) |
+| `ModelF1DropVsReference` | reference test macro-F1 − round macro-F1 > 0.05, with ≥ 2000 labelled flights, serving version only | 0 | warning | At 2000 flights macro-F1 noise is about ±0.01 (`compare.DEFAULT_MIN_SAMPLES`), so a 5-point drop is real; at 100 it was ±0.05, the size of the threshold. Round metrics change only once per round, so `for` adds nothing |
+| `ModelF1BelowQualityGate` | round macro-F1 < 0.33, with ≥ 2000 labelled flights, serving version only | 0 | critical | The same floor as `MIN_F1_MACRO`, which every model has to pass in training. Below it, roll back or retrain |
+| `SubgroupF1Gap` | airline/origin macro-F1 more than 0.15 below the overall macro-F1, for groups with ≥ 200 flights (`flight_subgroup_n_samples`), serving version only | 0 | warning | Fairness: a carrier or airport that is served much worse than average. A relative gap stays meaningful as overall F1 moves. The 200-flight floor (as in `compare.py`) is in the rule too, so a round run with a lower `--min-subgroup-samples` can't fire it: on 8 Dec, round 1 fired it for 13 small airports with 30+ flights |
+| `LowLabelCoverage` | `flight_model_label_coverage < 0.8`, serving version only | 0 | warning | If under 80 % of released labels join to a logged prediction, the round's metrics aren't representative (logging or join bug) |
 | `DriftJobStale` | last drift run > 45 min ago, or `drift.json` missing/unreadable | 10m | warning | 3 missed 15-min runs means drift monitoring is blind |
 | `MonitoringExporterDown` | `up{job="monitoring-exporter"} == 0` | 5m | warning | Without the exporter, every drift and performance alert silently stops |
 
 The reference for `ModelF1DropVsReference` is `flight_delay_model_reference_f1_macro{model_version}`.
 `serving-api` sets it from the loaded model's training run metric `test_f1_macro`, next to the
 reference prediction shares.
+
+**Serving version only.** `serving-api` also exports `flight_delay_model_info{model_version} 1` for
+the version it serves. Every round-based rule joins on it (`and on(model_version) …`):
+- a round for a retired version stays on dashboard 3, but it can't retrain the current model or
+  ask for its rollback;
+- on 8 Dec, round 1 scored v5 while v20 was serving, and its `SubgroupF1Gap` started workflow 5.
+
+After a deploy, the old container's series goes stale within 5 minutes.
 
 **Demonstration and tests.** `prometheus/tests/alerts_test.yml` feeds synthetic series to
 each rule with promtool. It checks that the alert fires above its threshold (after its `for`)

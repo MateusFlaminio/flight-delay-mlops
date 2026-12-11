@@ -115,4 +115,8 @@ jobs:
            "DISTANCE": 2475.0
           }]}'
 
-
+      # Every run pulls images tagged with a new commit SHA; without this they fill
+      # the VM's disk. Images still used by a container (running or not) are kept.
+      - name: Remove old Docker images
+        if: always()
+        run: docker image prune -a -f --filter "until=24h" || true

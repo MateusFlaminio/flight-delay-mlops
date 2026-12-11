@@ -489,7 +489,8 @@ def test_retrain_on_the_same_data_keeps_the_champion(
     data_path, local_mlflow, monkeypatch, capsys
 ):
     """train.py -> compare.py: the champion was refit on the test month, so a
-    challenger trained on the same data has no new months to be judged on."""
+    challenger trained on the same data has no new months to be judged on, and
+    on the same test months it scores the same: not the clear gain it needs."""
     from src.models import compare
 
     monkeypatch.setenv("MLFLOW_MODEL_NAME", "m")
@@ -505,4 +506,6 @@ def test_retrain_on_the_same_data_keeps_the_champion(
     code = compare.main(["--challenger-version", challenger])
 
     assert code == compare.KEEP
-    assert "after 2022-03" in capsys.readouterr().out.strip().splitlines()[-1]
+    reason = capsys.readouterr().out.strip().splitlines()[-1]
+    assert "same test months 2022-03..2022-03" in reason
+    assert "margin +0.005" in reason

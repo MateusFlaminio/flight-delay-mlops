@@ -37,8 +37,8 @@ import pandas as pd
 import pyarrow.parquet as pq
 import yaml
 from dotenv import load_dotenv
+from lightgbm import LGBMClassifier
 from mlflow.models import infer_signature
-from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
@@ -66,6 +66,7 @@ from src.data.preprocess import (
 from src.data.split import month_index, month_label, recent_holdout_split
 from src.features.build_features import FlightFeatures
 from src.features.delay_history import DelayHistoryFeatures, load_history_params
+from src.models.decision import ClassWeightedClassifier, tune_weights
 from src.models.registry import model_env_name, promote_to_production, set_staging
 
 DATA_PATH = ROOT / "data/processed/flights_clean.parquet"
@@ -80,8 +81,10 @@ TRAINING_DEFAULTS = {
     # The test window grows back month by month until it has this many flights
     # (the newest months may be live months with only a few labels)
     "min_test_rows": 100_000,
-    # Newest flights the classifier trains on (live first). Bounded by memory:
-    # the classifier holds a float64 copy of every feature (~1 GB per 1M rows).
+    # Newest flights the classifier trains on (live first). Bounded by VM1's 3 GB
+    # training container. Newest rows beat a sample spread over the year, and 2M
+    # rows didn't beat 1M once the decision weights are tuned (2023-10..12 macro-F1:
+    # 1M 0.384, 2M 0.379, at +0.8 GB peak memory).
     "max_train_rows": 1_000_000,
     # Extra uniform sample of OLDER flights, only for the feature steps (delay
     # history, traffic, codes), so the history reaches past months and last year
@@ -120,12 +123,13 @@ INPUT_COLUMNS = [
 ]
 
 PARAMS = {
-    "max_iter": 200,
-    "learning_rate": 0.1,
-    # About 79% of flights are on time. Without this the model would mostly
-    # predict on_time and almost never catch a delay.
+    "n_estimators": 500,
+    "learning_rate": 0.05,
+    "num_leaves": 63,
     "class_weight": "balanced",
     "random_state": 42,
+    "n_jobs": -1,
+    "verbosity": -1,
 }
 
 # Memory-lean loading: text as categories, small number types (13M rows: about
@@ -145,6 +149,9 @@ SMALL_TYPES = {
 }
 SEED = 42
 PREDICT_CHUNK_ROWS = 500_000
+# The decision weights (src/models/decision.py) are tuned on the newest month of the
+# classifier's rows; with fewer rows there, or before it, they stay 1.0 (plain argmax)
+MIN_TUNE_ROWS = 5_000
 
 # The test window with the pre-refit model's predictions, saved in every run:
 # the registered model is refit on these months, so src/models/compare.py
@@ -166,13 +173,15 @@ def load_training_params(path=PARAMS_PATH):
     return {**TRAINING_DEFAULTS, **section}
 
 
-def build_pipeline(params=PARAMS, history_params=None):
+def build_pipeline(params=PARAMS, history_params=None, weights=None):
     """
     Raw flights -> numbers -> gradient boosting.
     FlightFeatures: time, calendar, distance, airport traffic, category codes.
     DelayHistoryFeatures: how often this airline / airport / route / flight was
     late in past months, weighted by recency (needs the labels, so the Pipeline
     passes y to it in fit).
+    The classifier's probabilities are weighted per class before the most likely
+    one is picked (`weights`, see src/models/decision.py; None = plain argmax).
     """
     history_params = history_params or load_history_params(PARAMS_PATH)
     features = FeatureUnion(
@@ -185,7 +194,7 @@ def build_pipeline(params=PARAMS, history_params=None):
     return Pipeline(
         [
             ("features", features),
-            ("model", HistGradientBoostingClassifier(**params)),
+            ("model", ClassWeightedClassifier(LGBMClassifier(**params), weights)),
         ]
     )
 
@@ -298,7 +307,7 @@ def select_training_rows(flights, max_rows, history_rows, seed=SEED):
     return recent, np.sort(older)
 
 
-def fit_recent(flights, recent, history_extra, params, history_params):
+def fit_recent(flights, recent, history_extra, params, history_params, weights=None):
     """
     Fit the feature steps on recent + older rows, the classifier on the recent
     rows only. Returns an ordinary fitted Pipeline (what the API loads).
@@ -310,7 +319,7 @@ def fit_recent(flights, recent, history_extra, params, history_params):
             "history train_gap_max_months > lag_months is not supported with the "
             "row budgets (the classifier rows are transformed, not fit_transformed)"
         )
-    pipeline = build_pipeline(params, history_params)
+    pipeline = build_pipeline(params, history_params, weights)
     features, model = pipeline.named_steps["features"], pipeline.named_steps["model"]
     feature_rows = flights.iloc[np.sort(np.concatenate([recent, history_extra]))]
     features.fit(feature_rows[INPUT_COLUMNS], feature_rows[TARGET_COLUMN])
@@ -318,6 +327,38 @@ def fit_recent(flights, recent, history_extra, params, history_params):
     rows = flights.iloc[recent]
     model.fit(features.transform(rows[INPUT_COLUMNS]), np.asarray(rows[TARGET_COLUMN]))
     return pipeline
+
+
+def tune_decision_weights(flights, recent, history_extra, params, history_params):
+    """
+    Decision weights for the classifier, tuned for macro-F1 on the newest month
+    of `recent` by a model fit (features and classifier) without that month, so
+    no test month decides them. Returns (weights, macro_f1, month), or
+    (None, None, None) when either side has fewer than MIN_TUNE_ROWS flights.
+    """
+    months = month_index(flights.iloc[recent])
+    newest = months.max()
+    tune_rows = months == newest
+    if min(tune_rows.sum(), (~tune_rows).sum()) < MIN_TUNE_ROWS:
+        return None, None, None
+    pipeline = fit_recent(
+        flights, recent[~tune_rows], history_extra, params, history_params
+    )
+    tune_set = flights.iloc[recent[tune_rows]]
+    X = tune_set[INPUT_COLUMNS]
+    proba = np.concatenate(
+        [
+            pipeline.predict_proba(X.iloc[start : start + PREDICT_CHUNK_ROWS])
+            for start in range(0, len(X), PREDICT_CHUNK_ROWS)
+        ]
+    )
+    weights, f1 = tune_weights(
+        proba,
+        np.asarray(tune_set[TARGET_COLUMN]),
+        pipeline.classes_,
+        fixed_class=CLASS_NAMES[ON_TIME],
+    )
+    return weights, f1, month_label(newest)
 
 
 def predict_in_chunks(pipeline, X, chunk_rows=PREDICT_CHUNK_ROWS):
@@ -450,8 +491,25 @@ def train(
 
     history_params = load_history_params(PARAMS_PATH)
     with mlflow.start_run(run_name="baseline"):
+        # Decision weights first (one extra fit, without the newest training month),
+        # then the gate model with them; the refit below reuses the same weights
+        weights, tune_f1, tune_month = tune_decision_weights(
+            flights, recent, history_extra, params, history_params
+        )
+        if weights:
+            print(
+                f"decision weights {weights} (macro-F1 {tune_f1:.4f} on {tune_month})"
+            )
+            mlflow.log_params({f"decision_weight_{c}": w for c, w in weights.items()})
+            mlflow.log_params({"decision_tune_month": tune_month})
+            mlflow.log_metric("decision_tune_f1_macro", tune_f1)
+        else:
+            print("decision weights: not tuned (too few rows), plain argmax")
+
         # Train
-        pipeline = fit_recent(flights, recent, history_extra, params, history_params)
+        pipeline = fit_recent(
+            flights, recent, history_extra, params, history_params, weights
+        )
 
         # See how it does on the months it has never seen.
         # Macro-F1 is the main score: every class counts the same, not just on_time.
@@ -517,7 +575,7 @@ def train(
                 f"({month_range(final_set)}) + {len(history_extra):,} older rows"
             )
             pipeline = fit_recent(
-                flights, recent, history_extra, params, history_params
+                flights, recent, history_extra, params, history_params, weights
             )
         else:
             final_set = recent_set

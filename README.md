@@ -33,7 +33,7 @@ and production monitoring with Prometheus/Grafana. See
 | `src/models/` | `train.py` (training, quality gate, MLflow logging), `registry.py` (staging/production aliases) |
 | `src/monitoring/` | `drift_detection.py` (PSI / JS / KS), `evaluation.py` (delayed-label scoring per round, overall and per airline/origin), `exporter.py` (publishes both to Prometheus) |
 | `serving/` | FastAPI app (`app.py`), request schemas, per-flight request log, Dockerfile |
-| `training/` | Training container (Dockerfile + entrypoint: `dvc pull` → `dvc repro` → train) |
+| `training/` | Training container (Dockerfile + entrypoint: `dvc pull` of what training reads → train; no `dvc repro` on VM1) |
 | `infrastructure/vm1_tracking/` | MLflow + PostgreSQL compose stack, DVC worker, ingest/join scripts |
 | `infrastructure/vm2_production/` | Serving API + Prometheus + Grafana compose stack, dashboards, setup script |
 | `.github/workflows/` | CI → Delivery → Staging → Deployment pipelines |
@@ -92,8 +92,8 @@ every class ≥ 1 % of test predictions).
 
 ### Feature drift detection
 
-Compares a batch (CSV, Parquet, a JSONL file, or a directory of `requests-*.jsonl`
-request logs) with the 2022–2023 reference data: PSI and Jensen-Shannon divergence
+Compares a batch (CSV, Parquet, a JSONL file, or a directory of `requests-*.jsonl[.gz]`
+request logs, streamed with sandbox rows dropped) with the 2022–2023 reference data: PSI and Jensen-Shannon divergence
 for categorical features, two-sample KS for numeric features.
 
 ```bash
@@ -120,6 +120,18 @@ uv run python -m src.monitoring.evaluation --round-id 3 --labels labels_round3.p
 Logs one MLflow run per serving model version to the `production_monitoring`
 experiment (macro-F1, accuracy, per-class F1, confusion matrix, label coverage, and
 per-airline / per-origin subgroups with at least `--min-subgroup-samples` flights).
+
+The live labels posted to `POST /labels` are also written to `labels-<day>.jsonl` in
+`REQUEST_LOG_DIR`. They are scored by matching each label to its prediction on
+`(request_id, row_index)`:
+
+```bash
+uv run python -m src.monitoring.evaluation --live-labels request_logs --date 2026-12-09 \
+  --log-dir request_logs --output-metrics rounds/round_2026-12-09.json
+```
+
+On VM2, `monitoring-jobs` runs this once for each finished day, for the serving model
+version. A day missed at midnight is caught up later, oldest first (`EVAL_CATCHUP_DAYS`, default 7).
 
 ### Monitoring exporter
 
@@ -189,12 +201,12 @@ configuration:
 ```bash
 cd infrastructure/vm1_tracking
 cp .env.example .env              # set a strong POSTGRES_PASSWORD and the DVC keys
-docker compose up -d --build      # postgres + mlflow on port 5000
+docker compose up -d --build      # postgres + mlflow on host port ${MLFLOW_PORT:-5000} (5001 on VM1)
 docker compose --profile jobs build dvc-worker
-curl http://localhost:5000/version
+curl http://localhost:5001/version
 ```
 
-Clients use `MLFLOW_TRACKING_URI=http://<VM1_IP>:5000`. To pull inference logs from VM2
+Clients use `MLFLOW_TRACKING_URI=http://<VM1_IP>:<MLFLOW_PORT>` (currently `http://10.17.0.164:5001`). To pull inference logs from VM2
 and version joined data with DVC, run `bash scripts/dvc_setup.sh <vm2_user> <vm2_ip> <vm2_ready_dir>`
 (sets up SSH and the cron jobs; see [`docs/dvc_live.md`](docs/dvc_live.md)).
 
@@ -204,11 +216,19 @@ and version joined data with DVC, run `bash scripts/dvc_setup.sh <vm2_user> <vm2
 cd infrastructure/vm2_production
 cp .env.example .env              # VM1 address, image repository, Grafana admin password
 docker compose up -d
-bash scripts/vm2_setup.sh         # one-time: inference log folder + hourly rotation cron
+bash scripts/vm2_setup.sh         # one-time: inference log folder + rotation cron
 ```
 
-The CD workflow redeploys only `serving-api`. Ports: API `8080`, Prometheus `9090`,
-Grafana `3000` (dashboards are provisioned from `grafana/provisioning/`).
+Workflow 4 redeploys the whole stack from the runner's checkout:
+- the containers: API, `monitoring-jobs`, exporter, alert webhook, Alertmanager, Prometheus and Grafana;
+- with the env taken from the repository variables and secrets (VM2's `.env` is only for manual runs).
+
+Ports: API `8080`, Prometheus `9090`, Alertmanager `9093`, Grafana `3000` (dashboards are provisioned from
+`grafana/provisioning/`).
+
+**One-time after the first deploy:** copy the drift reference sample into the `monitoring_data` volume
+(`docs/architecture.md` §8). Hosts, crons, checks and manual steps are in
+[`docs/operations.md`](docs/operations.md).
 
 ---
 
@@ -216,6 +236,7 @@ Grafana `3000` (dashboards are provisioned from `grafana/provisioning/`).
 
 - [Project statement](docs/project_statement.md) - assignment and grading
 - [Architecture](docs/architecture.md) - components, data flow, CI/CD, monitoring
+- [Operations runbook](docs/operations.md) - VMs, crons, checks, manual steps, disk, incident log
 - [Improvements backlog](docs/improvements.md) - known gaps, bugs and next steps
 - [API reference](docs/api_reference.md) - request log format
 - [Live inference data tracking](docs/dvc_live.md) - VM2 → VM1 log ingestion with DVC

@@ -53,6 +53,12 @@ MODEL_REFERENCE_F1 = Gauge(
     ["model_version"],
 )
 
+MODEL_INFO = Gauge(
+    "flight_delay_model_info",
+    "Model version the API serves (always 1); alerts only act on rounds for it",
+    ["model_version"],
+)
+
 MODEL_READY = Gauge(
     "flight_delay_model_ready",
     "Whether the ML model is loaded and ready for inference (1=ready, 0=not ready)",
@@ -138,6 +144,7 @@ def load_model() -> tuple[Any, str]:
         total = sum(shares.values())
         for label, value in shares.items():
             PREDICTION_REFERENCE_SHARE.labels(predicted_class=label).set(value / total)
+    MODEL_INFO.labels(model_version=str(mv.version)).set(1)
     if "test_f1_macro" in run_metrics:
         MODEL_REFERENCE_F1.labels(model_version=str(mv.version)).set(
             float(run_metrics["test_f1_macro"])
@@ -207,14 +214,20 @@ def health_check(response: Response) -> dict[str, Any]:
 
 @app.post("/labels", status_code=200)
 def receive_labels(request: GroundTruthRequest) -> dict[str, Any]:
-    """Persist ground-truth labels and post-flight outcomes; raise 500 on write failure so leaderboard retries."""
+    """Persist ground-truth labels and post-flight outcomes; raise 500 on write failure so leaderboard retries.
+
+    The batch log (active_labels.jsonl, pulled by VM1) is authoritative. A copy of the
+    labels also goes next to the request logs for the evaluation rounds; that write
+    never fails the request.
+    """
+    received_at = datetime.now(UTC)
     try:
         log_inference(
             [
                 {
                     "request_id": request.request_id,
                     "mode": request.mode,
-                    "received_at": datetime.now(UTC).isoformat(),
+                    "received_at": received_at.isoformat(),
                     "labels": request.labels,
                     "outcomes": request.outcomes,
                 }
@@ -225,6 +238,12 @@ def receive_labels(request: GroundTruthRequest) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=500, detail="Failed to persist labels") from exc
 
+    request_log.log_labels(
+        request_id=request.request_id,
+        received_at=received_at,
+        mode=request.mode,
+        labels=list(request.labels),
+    )
     return {"status": "received", "accepted": len(request.labels)}
 
 

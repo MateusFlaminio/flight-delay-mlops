@@ -81,6 +81,7 @@ LEAKY_PREFIXES = ("DEP_DELAY", "ARR_DELAY")
 # Columns main() reads from flights_clean.parquet
 NEEDED_COLUMNS = [
     DATE_COLUMN,
+    "DAY_OF_WEEK",
     "OP_UNIQUE_CARRIER",
     "ORIGIN",
     "ORIGIN_STATE_ABR",
@@ -119,7 +120,14 @@ ROW_FEATURES = [
     "DEP_HOUR",
     "DEP_SIN",
     "DEP_COS",
+    "ARR_MINUTE",
+    "ARR_HOUR",
+    "ARR_SIN",
+    "ARR_COS",
     "DISTANCE",
+    "DAY_OF_WEEK",
+    "DAY_OF_WEEK_SIN",
+    "DAY_OF_WEEK_COS",
     "DAY",
     "DAY_SIN",
     "DAY_COS",
@@ -386,6 +394,7 @@ def row_features(flights):
     flights = as_frame(flights)
     dates = parse_flight_dates(flights[DATE_COLUMN])  # ISO or raw BTS, invalid -> error
     dep = hhmm_to_minutes(flights["CRS_DEP_TIME"])
+    arr = hhmm_to_minutes(flights["CRS_ARR_TIME"])
 
     features = pd.DataFrame(index=flights.index)
 
@@ -396,11 +405,20 @@ def row_features(flights):
     features["DEP_SIN"] = np.sin(2 * np.pi * dep / MINUTES_PER_DAY)
     features["DEP_COS"] = np.cos(2 * np.pi * dep / MINUTES_PER_DAY)
 
+    features["ARR_MINUTE"] = arr
+    features["ARR_HOUR"] = arr // 60
+    features["ARR_SIN"] = np.sin(2 * np.pi * arr / MINUTES_PER_DAY)
+    features["ARR_COS"] = np.cos(2 * np.pi * arr / MINUTES_PER_DAY)
+
     features["DISTANCE"] = pd.to_numeric(flights["DISTANCE"], errors="coerce")
 
-    # Calendar: circular representation of month and day-of-month
+    # Calendar: circular representation of day-of-week, day-of-month and month
+    dow = pd.to_numeric(flights["DAY_OF_WEEK"], errors="coerce")
     month = dates.dt.month
     day = dates.dt.day
+    features["DAY_OF_WEEK"] = dow
+    features["DAY_OF_WEEK_SIN"] = np.sin(2 * np.pi * (dow - 1) / 7)
+    features["DAY_OF_WEEK_COS"] = np.cos(2 * np.pi * (dow - 1) / 7)
     features["DAY"] = day
     features["DAY_SIN"] = np.sin(2 * np.pi * (day - 1) / 31)
     features["DAY_COS"] = np.cos(2 * np.pi * (day - 1) / 31)

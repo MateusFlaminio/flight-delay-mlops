@@ -3,7 +3,7 @@
 import json
 from datetime import UTC, datetime
 
-from serving.request_log import log_batch
+from serving.request_log import log_batch, log_labels
 
 RECORD = {"ORIGIN": "JFK", "DEST": "LAX", "DISTANCE": 2475.0}
 WHEN = datetime(2024, 1, 15, 8, 30, tzinfo=UTC)
@@ -77,3 +77,37 @@ def test_never_raises_on_write_failure(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("REQUEST_LOG_DIR", str(blocker))
 
     write()  # must not raise
+
+
+def test_log_labels_writes_one_line_per_request_in_daily_file(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(tmp_path))
+
+    log_labels("abc", WHEN, "live", ["on_time", "severe_delay"])
+    log_labels("def", WHEN, "sandbox", ["moderate_delay"])
+
+    path = tmp_path / "labels-2024-01-15.jsonl"
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    assert lines == [
+        {
+            "request_id": "abc",
+            "received_at": "2024-01-15T08:30:00+00:00",
+            "mode": "live",
+            "labels": ["on_time", "severe_delay"],
+        },
+        {
+            "request_id": "def",
+            "received_at": "2024-01-15T08:30:00+00:00",
+            "mode": "sandbox",
+            "labels": ["moderate_delay"],
+        },
+    ]
+
+
+def test_log_labels_never_raises(tmp_path, monkeypatch) -> None:
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+    monkeypatch.setenv("REQUEST_LOG_DIR", str(blocker))
+
+    log_labels("abc", WHEN, "live", ["on_time"])  # must not raise

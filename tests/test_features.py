@@ -62,6 +62,7 @@ def flights():
             "DEST": ["LAX", "JFK", "SFO"],
             "DEST_CITY_NAME": ["Los Angeles, CA", "New York, NY", "San Francisco, CA"],
             "DEST_STATE_ABR": ["CA", "NY", "CA"],
+            "DAY_OF_WEEK": [6, 3, 6],
             "CRS_DEP_TIME": [0, 930, 2359],
             "CRS_ARR_TIME": [1200, 1230, 2359],
             "DISTANCE": [2475.0, 2475.0, 2586.0],
@@ -84,7 +85,9 @@ def unseen_flight():
         "ORIGIN_CITY_NAME": "Chicago, IL",
         "DEST": "MIA",
         "DEST_CITY_NAME": "Miami, FL",
+        "DAY_OF_WEEK": 5,
         "CRS_DEP_TIME": 1200,
+        "CRS_ARR_TIME": 1500,
         "DISTANCE": 1197.0,
     }
 
