@@ -82,3 +82,11 @@ data/inference/
 !.env.example
 # VM2: the API's batch logs (vm2_setup.sh, INFERENCE_DATA_DIR)
 serving/data/
+
+# LaTeX build files
+*.aux
+*.fdb_latexmk
+*.fls
+*.out
+*.toc
+*.synctex.gz

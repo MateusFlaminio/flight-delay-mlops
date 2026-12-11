@@ -1,0 +1,1276 @@
+% =====================================================================================
+%  Predicting Flight Delay Severity: an End-to-End MLOps System
+%  Technical report -- Advanced Artificial Intelligence Laboratory 2026-2027, Group 10
+%
+%  Single file: compile with pdfLaTeX (Overleaf does this by default).
+%  Both diagrams are drawn with TikZ.
+% =====================================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{microtype}
+\DisableLigatures[-]{encoding=T1,family=tt*}  % keep "--" as two hyphens in code
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,longtable,array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\emergencystretch}{3em}
+\captionsetup{font=small,labelfont=bf}
+\renewcommand{\arraystretch}{1.15}
+
+% ---- Code identifiers: \code{file_name.py} (underscores need no escaping) ----------
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+% ---- TikZ styles ---------------------------------------------------------------------
+\tikzset{
+  comp/.style   = {draw, rounded corners=2pt, fill=white, align=center, font=\footnotesize,
+                   text width=2.6cm, minimum height=0.95cm, inner sep=3pt},
+  cloud/.style  = {comp, fill=blue!6},
+  ext/.style    = {comp, fill=green!8},
+  vm/.style     = {draw, dashed, rounded corners=4pt, inner sep=9pt, fill=black!3},
+  vmlabel/.style= {font=\footnotesize\bfseries, anchor=south west},
+  flow/.style   = {-{Stealth[length=2.2mm]}, thick},
+  lbl/.style    = {font=\scriptsize, fill=white, inner sep=1pt},
+}
+
+\title{\textbf{Predicting Flight Delay Severity:\\ an End-to-End MLOps System}\\[6pt]
+  \large Technical report}
+\author{Group 10 (``Pastel de Data'')\\[4pt]
+  {\normalsize
+  \begin{tabular}{@{}c@{\hspace{1.2em}}c@{\hspace{1.2em}}c@{\hspace{1.2em}}c@{}}
+    Daniel Nunes & José Moura & Mateus Flamínio & Ulisses Rodrigues \\
+    \small 2022212535 & \small 2021273987 & \small 2022214881 & \small 2022215073 \\ 
+  \end{tabular}}\\[6pt]
+  \small Advanced Artificial Intelligence Laboratory, 2026--2027}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report describes the system that Group 10 built to classify US domestic flights into three
+arrival-delay classes (\code{on_time}, \code{moderate_delay} and \code{severe_delay}) before
+departure, and to run that classifier as a monitored production service. The model is a
+gradient-boosted tree classifier (LightGBM) trained on 13.3 million flights from 2022--2023,
+using only the ten schedule fields that the prediction API receives. It reaches a macro-F1 of
+0.377 on four held-out months, against 0.29 for a model that always predicts \code{on_time}.
+
+Most of the work, and most of this report, is about the system around the model: data and model
+versioning with DVC and MLflow; five GitHub Actions workflows that test, train, stage, deploy and
+retrain the model; a FastAPI service on a dedicated virtual machine; a monitoring stack
+(Prometheus, Grafana and Alertmanager) that watches the service, the input distribution and, once
+labels arrive, the model's accuracy per airline and per airport; and a retraining workflow that
+alerts can start, which replaces the production model only when the new one is not worse.
+
+The system has run on two 4\,GB virtual machines since November 2026 and has answered the course
+evaluation server continuously. The report explains the design choices and the reasons for them,
+and describes the problems we found during deployment. Most of them came from the limits of the
+small machines and from the way the monitoring values behave over time.
+\end{abstract}
+
+\clearpage
+\tableofcontents
+\newpage
+
+% =====================================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Flight delays are costly for airlines and passengers, and an early warning that a flight is
+likely to be late, or very late, has practical value. The project statement
+asks for a model that predicts, \textbf{before departure}, the severity of a flight's arrival
+delay:
+\begin{itemize}
+  \item \code{on_time}: less than 15 minutes late;
+  \item \code{moderate_delay}: 15 to 59 minutes late;
+  \item \code{severe_delay}: 60 minutes or more.
+\end{itemize}
+
+The model must be served through a batch HTTP API that the course evaluation server calls during
+several evaluation rounds. Each round brings flights from later months, so the data drifts over
+time, and the true labels are released only after a delay.
+
+The statement puts more weight on engineering than on accuracy. Grading emphasises
+reproducibility, automation, reliability and engineering quality. A good answer is therefore a
+complete MLOps system, built so that each step is versioned, tested, automated and observable: a
+way to train a model reproducibly, a way to move a model safely from training to production, a
+way to notice when it stops working, and a way to replace it.
+
+Three constraints shaped almost every decision described in this report.
+\begin{enumerate}
+  \item \textbf{No future information.} Only fields known before the scheduled departure may be
+    used. The API receives exactly ten schedule fields per flight, so the model is restricted to
+    them.
+  \item \textbf{Small machines.} The team was given two virtual machines, each with 2 vCPUs, 4\,GB
+    of RAM and a 19\,GB disk, inside the university network. The full dataset needs about 11\,GB of
+    memory as a plain pandas table. Many design choices exist only to fit these machines.
+  \item \textbf{Delayed labels.} At prediction time nothing is known about the outcome, and the
+    labels for a round arrive hours or days later. Monitoring must therefore work in two steps:
+    first on the inputs, which are available at once, and then on accuracy, once labels exist.
+\end{enumerate}
+
+\Cref{sec:architecture} gives an overview of the architecture. \Cref{sec:data,sec:model}
+describe the data and the model, \cref{sec:tracking} covers experiment tracking and the model
+registry, and \cref{sec:cicd} the CI/CD pipeline and continuous training. \Cref{sec:serving}
+covers the serving API and \cref{sec:monitoring} monitoring, drift detection and alerting.
+\Cref{sec:deployment} reports what we observed while the system was deployed,
+\cref{sec:results} discusses the results and \cref{sec:conclusion} concludes.
+
+% =====================================================================================
+\section{System architecture}
+\label{sec:architecture}
+
+\subsection{Overview}
+
+The system is split over two virtual machines and a few cloud services (\cref{fig:architecture}).
+
+\begin{itemize}
+  \item \textbf{VM1, ``tracking and training''} (\code{10.17.0.164}) runs the MLflow tracking
+    server with a PostgreSQL database, which stores every experiment and the model registry; a
+    GitHub Actions self-hosted runner, which executes the training, staging and retraining
+    workflows; and a nightly job (\code{dvc-worker}), which turns the live traffic and its labels
+    into a new version of the training data.
+  \item \textbf{VM2, ``production''} (\code{10.17.0.235}) runs the prediction API, the monitoring
+    jobs, Prometheus, Grafana and Alertmanager, and a second self-hosted runner, which deploys new
+    versions.
+  \item \textbf{In the cloud,} GitHub holds the code and runs the hosted part of the CI; the
+    GitHub Container Registry (GHCR) stores the Docker images; and Cloudflare R2, an
+    S3-compatible object store, is the DVC remote where the large data files live.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}
+  % ---- cloud services and external client (top row) ----
+  \node[cloud] (github) at (-3,0)    {GitHub\\(code, hosted CI)};
+  \node[cloud] (r2)     at (1.65,0)  {Cloudflare R2\\(DVC remote)};
+  \node[cloud] (ghcr)   at (6.3,0)   {GHCR\\(Docker images)};
+  \node[ext]   (eval)   at (12.6,0)  {Course evaluation\\server};
+
+  % ---- VM1 ----
+  \node[comp] (dvcw)    at (0,-3)    {\code{dvc-worker}\\(nightly cron)};
+  \node[comp] (runner1) at (3.3,-3)  {Runner VM1\\+ training container};
+  \node[comp] (mlflow)  at (3.3,-5.5){MLflow server\\+ PostgreSQL};
+
+  % ---- VM2 ----
+  \node[comp] (runner2) at (9.3,-3)   {Runner VM2\\(deploys)};
+  \node[comp] (logs)    at (9.3,-5.5) {Batch and label logs\\(\code{ready/})};
+  \node[comp] (grafana) at (9.3,-8)   {Grafana\\(3 dashboards)};
+  \node[comp] (api)     at (12.6,-3)  {Serving API\\(FastAPI)};
+  \node[comp] (prom)    at (12.6,-5.5){Prometheus};
+  \node[comp] (alertm)  at (12.6,-8)  {Alertmanager\\+ alert webhook};
+  \node[comp,text width=2.9cm] (monjobs) at (17,-3)  {\code{monitoring-jobs}\\(drift, rounds)};
+  \node[comp,text width=2.9cm] (export)  at (17,-5.5){Metrics exporter};
+
+  % ---- VM boxes, titled inside (VM1 bottom left, VM2 top right) ----
+  \begin{scope}[on background layer]
+    \node[vm, fit={(dvcw)(runner1)(mlflow)(-1.3,-6.6)}] (vm1) {};
+    \node[vm, fit={(runner2)(grafana)(monjobs)(export)(17,-1.85)}] (vm2) {};
+  \end{scope}
+  \node[font=\footnotesize\bfseries, anchor=south west] at ($(vm1.south west)+(0.12,0.08)$) {VM1: tracking and training};
+  \node[font=\footnotesize\bfseries, anchor=north east] at ($(vm2.north east)+(-0.12,-0.08)$) {VM2: production};
+
+  % ---- flows ----
+  \draw[flow] (eval) -- node[lbl,right,pos=0.3]{\code{/classify}, \code{/labels}} (api);
+  \draw[flow] (r2) -- node[lbl]{dvc pull} (runner1);
+  \draw[flow] (dvcw) -- node[lbl]{dvc push} (r2);
+  \draw[flow] (ghcr) -- node[lbl]{images} (runner1);
+  \draw[flow] (ghcr) -- node[lbl]{images} (runner2);
+  \draw[flow] (runner1) -- node[lbl,pos=0.3]{train, register} (mlflow);
+  \draw[flow] (mlflow.south) |- node[lbl,pos=0.75]{load model} (10.95,-7.1) -- (10.95,-3) -- (api.west);
+  \draw[flow] (logs.west) -- (7.0,-5.5) -- (7.0,-4.25) -- node[lbl,pos=0.8]{nightly \code{rsync}} (0,-4.25) -- (dvcw.south);
+  \draw[flow] (api) -- node[lbl,pos=0.6]{batch logs} (logs);
+  \draw[flow] (api) -- node[lbl]{metrics} (prom);
+  \draw[flow] (api) -- node[lbl,above=1pt]{request logs} (monjobs);
+  \draw[flow] (monjobs) -- node[lbl]{JSON} (export);
+  \draw[flow] (export) -- (prom);
+  \draw[flow] (prom) -- (grafana);
+  \draw[flow] (prom) -- node[lbl]{alerts} (alertm);
+  \draw[flow] (alertm.south) -- (12.6,-9.6) -| node[lbl,pos=0.25]{start retraining (\code{workflow_dispatch})} (github.south);
+\end{tikzpicture}}
+\caption{System architecture. Training and tracking run on VM1, serving and monitoring on VM2.
+The self-hosted runners poll GitHub for jobs, so no inbound connection to the VMs is needed.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Why two machines, and why this split}
+
+The main reason for the split is isolation. Training is the most memory-hungry task in the
+system. If it shared a machine with the API, a training run could take the memory the API needs
+and make it fail while the evaluation server is calling it. Placing training on VM1 and the API
+on VM2 means that a failed or heavy training run can never affect production. The monitoring
+stack sits next to the API because it reads the API's logs and metrics directly. MLflow sits
+next to training, because training is its main writer.
+
+Both VMs live inside the university network, and GitHub cannot reach them. This is why the
+workflows that need the VMs run on \textbf{self-hosted runners}: a runner process on each VM polls
+GitHub for jobs, so no inbound connection is needed. Everything that does not need the VMs (lint,
+unit tests, image builds) runs on GitHub's hosted runners, which are faster and keep the VMs free.
+
+\subsection{The life of a flight}
+\label{sec:life}
+
+The easiest way to understand how the parts fit together is to follow one flight through the
+system.
+\begin{enumerate}
+  \item \textbf{Prediction.} The evaluation server sends a batch of 1,000 flights to
+    \code{POST /classify} on VM2. The API validates the request, runs the production model and
+    returns one class per flight, in input order. It also writes two logs: one line per flight
+    for monitoring, and one line per batch for the training data.
+  \item \textbf{Monitoring without labels.} Prometheus collects request counts, latencies and the
+    mix of predicted classes every 15 seconds. Every 15 minutes, a monitoring job compares the
+    last seven days of inputs with the training data. Both feed Grafana dashboards and alert
+    rules.
+  \item \textbf{Labels.} Hours or days later, the evaluation server sends the true classes for
+    that batch to \code{POST /labels}, identified by the batch's \code{request_id}.
+  \item \textbf{Evaluation.} Once a day, the monitoring job matches yesterday's labels with the
+    logged predictions and computes the model's accuracy, overall and per airline and airport.
+  \item \textbf{Data versioning.} Every night, VM1 pulls the batch logs and label logs from VM2,
+    joins them, and stores the labelled live flights as a new DVC version of the training data.
+  \item \textbf{Retraining.} If drift or a drop in accuracy triggers an alert, the alert webhook
+    starts the retraining workflow on VM1. The workflow trains a new model on the historical data
+    plus the new live data, compares it with the production model, and promotes and deploys it
+    only if it is not worse.
+\end{enumerate}
+
+% =====================================================================================
+\section{Data and preprocessing}
+\label{sec:data}
+
+\subsection{The dataset}
+
+The training data is the \emph{On-Time Performance} export of the US Bureau of Transportation
+Statistics for January 2022 to December 2023. It is a single CSV file of 1.5\,GB with
+13,577,024 flights. After cleaning (\cref{sec:preprocessing}), 13,275,415 flights remain. They
+cover 17 airlines and 372 origin airports.
+
+The classes are strongly imbalanced (\cref{tab:classes}). The overall mix is almost the same in
+both years, but it changes a lot within a year: the share of delayed flights ranges from 13.6\,\%
+in November 2023 to 28.6\,\% in July 2023. This seasonality matters for two later decisions: the
+model is tested on several months rather than one (\cref{sec:validation}), and it is trained on
+the most recent flights (\cref{sec:rows}).
+
+\begin{table}[htbp]
+\centering
+\caption{Class shares of the clean dataset.}
+\label{tab:classes}
+\begin{tabular}{lccc}
+\toprule
+ & \code{on_time} & \code{moderate_delay} & \code{severe_delay} \\
+\midrule
+2022 & 78.9\,\% & 14.1\,\% & 7.0\,\% \\
+2023 & 79.4\,\% & 13.7\,\% & 6.9\,\% \\
+\midrule
+2022--2023 & 79.2\,\% & 13.9\,\% & 6.9\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The label}
+
+The label comes from the BTS field \code{ARR_DELAY_GROUP}, which already bins the arrival delay
+into 15-minute groups. Groups $-2$ to $0$ (early, or less than 15 minutes late) become
+\code{on_time}; groups 1 to 3 (15 to 59 minutes) become \code{moderate_delay}; and groups 4 to 12
+(60 minutes or more) become \code{severe_delay}. These bands match the class limits of the
+statement exactly. Using the official grouping rather than recomputing it from the delay in
+minutes avoids any mistakes at the 15- and 60-minute boundaries.
+
+\subsection{Preprocessing}
+\label{sec:preprocessing}
+
+\path{src/data/preprocess.py} turns the raw CSV into a clean Parquet file
+(\path{data/processed/flights_clean.parquet}). It works as follows.
+
+\begin{description}[style=unboxed,leftmargin=0pt]
+  \item[Chunked reading.] The CSV is read in chunks of 250,000 rows, and each chunk is written as
+    soon as it is cleaned. The whole file never has to fit in memory, which matters on 4\,GB
+    machines.
+  \item[Schema check.] The first chunk is checked for every required column. A renamed or missing
+    column stops the pipeline with a clear message, instead of producing a silently wrong dataset.
+  \item[Removed flights.] Cancelled flights, diverted flights and flights without an arrival
+    delay group are removed. They have no arrival delay, so they have no label. This removes
+    301,609 flights (2.2\,\%).
+  \item[Date parsing.] Dates are parsed in both formats the system meets: the raw BTS format
+    (\code{1/3/2022 12:00:00 AM}) and the ISO format that the API receives (\code{2022-01-03}).
+    Any other format raises an error, because a date that silently became ``missing'' would later
+    become wrong calendar features.
+  \item[Normalised codes.] Airline and airport codes are stripped and upper-cased, so that the
+    same airport is written the same way in training and in serving.
+  \item[Sorting.] The file is sorted by date (a stable sort). All splits in the project are by
+    calendar month, and a sorted file makes them cheap and reproducible.
+\end{description}
+
+The result is a typed, compressed file of 148\,MB, a tenth of the CSV. The training code can
+read it one column at a time.
+
+\subsection{Avoiding leakage}
+\label{sec:leakage}
+
+The most serious mistake a delay model can make is to use information that does not exist at
+prediction time, such as the actual departure delay. The project prevents this in three ways.
+\begin{enumerate}
+  \item \textbf{The model's input is the API's input.} The model only ever receives the ten fields
+    of the API's request schema (\code{FlightRecord} in \code{serving/schemas.py}):
+    \code{DAY_OF_WEEK}, \code{FL_DATE}, \code{OP_UNIQUE_CARRIER}, \code{ORIGIN},
+    \code{ORIGIN_CITY_NAME}, \code{DEST}, \code{DEST_CITY_NAME}, \code{CRS_DEP_TIME},
+    \code{CRS_ARR_TIME} and \code{DISTANCE}. A unit test checks that the training code uses
+    exactly these columns.
+  \item \textbf{Delay columns cannot reach the features.} The clean file still contains the delay
+    columns, because the label and the analysis need them. A guard in the feature code
+    (\code{assert_no_leaks}) fails if any column starting with \code{DEP_DELAY} or
+    \code{ARR_DELAY} reaches a feature matrix.
+  \item \textbf{History is lagged.} The delay-history features (\cref{sec:features}) only look at
+    months before the flight's own month.
+\end{enumerate}
+Restricting training to the API's fields has a second benefit: training and serving build the
+features from the same inputs with the same code, so they cannot drift apart.
+
+\subsection{Data versioning with DVC}
+\label{sec:dvc}
+
+The data files are far too large for Git, but every model must be traceable to the exact data it
+was trained on. The project uses DVC. Git stores small pointer files (\code{*.dvc},
+\code{dvc.lock}) that contain the hash of each data file, and the files themselves live in
+Cloudflare R2. The pipeline in \code{dvc.yaml} has two stages: \code{preprocess} (CSV to
+\code{flights_clean.parquet}), and \code{build_features}, an analysis stage that also checks every
+date and time and writes a report if one is malformed.
+
+\paragraph{Why R2 as the remote.} We chose an external object store rather than a folder on a VM
+because every developer, both VMs and the CI must reach the same remote. R2 is S3-compatible, so
+DVC supports it directly.
+
+\paragraph{Where the stages are rebuilt.} \code{build_features} needs about 9\,GB of RAM, which
+VM1 does not have. The stages are therefore rebuilt on a developer machine
+(\code{dvc repro && dvc push}), and the new \code{dvc.lock} is committed. A CI check fails any pull
+request whose \code{dvc.lock} does not match the stage code or parameters, so an outdated lock is
+caught in seconds and never reaches VM1. The training container only downloads the files that
+training reads (\cref{sec:container}).
+
+Every training run records the hash of the clean data (\code{data_md5}) and of the live data
+(\code{live_data_md5}) as MLflow tags. A registered model can therefore be traced back to the
+exact data versions it saw.
+
+\subsection{Live data}
+\label{sec:live}
+
+The flights that the evaluation server sends, together with their labels released later, are the
+most valuable training data: they are newer than anything in the BTS file. The system collects
+them as follows (\code{docs/dvc_live.md}).
+\begin{enumerate}
+  \item \textbf{Logging on VM2.} The API appends every batch it classifies to \code{active.jsonl},
+    and every label message to \code{active_labels.jsonl}. These writes run after the response is
+    sent, so they add no latency.
+  \item \textbf{Rotation on VM2.} Every five minutes, a cron job moves the active files into a
+    \code{ready/} folder, using an atomic rename through a \code{rotating/} folder. A file in
+    \code{ready/} is therefore always complete.
+  \item \textbf{Pull from VM1.} At 00:05 every night, VM1 pulls the \code{ready/} files with
+    \code{rsync --remove-source-files}. VM1 starts the connection, so VM2 holds no credentials for
+    VM1 or for R2.
+  \item \textbf{Join on VM1.} At 00:10, a containerised job (\code{join_and_stage.py}) joins
+    predictions and labels on \code{request_id}. Live flights go to \code{data/joined/}, sandbox
+    flights go to a separate folder, predictions whose labels have not arrived wait in
+    \code{data/pending/}, and batches whose lengths do not match are quarantined. The job then
+    runs \code{dvc add} and \code{dvc push}, and commits the new pointer.
+  \item \textbf{Publish the history.} At 00:20, the pointer history is pushed to a dedicated Git
+    branch (\code{vm1-data}), so every live-data version is recorded on GitHub.
+\end{enumerate}
+
+The training workflows copy VM1's \textbf{committed} pointer into their checkout before training.
+Because the commit only happens after a successful \code{dvc push}, the pointer always refers to
+data that exists in R2. The training container then downloads it with a strict \code{dvc pull}:
+if the data is missing, the run fails instead of training silently without live data.
+
+\paragraph{Sandbox traffic.} Requests can be sent with \code{mode="sandbox"}. Our own smoke tests
+and part of the evaluation server's traffic use it. Sandbox flights are kept out of training,
+drift detection and performance monitoring everywhere in the system, because they are synthetic
+or repeated flights that would bias all three.
+
+% =====================================================================================
+\section{Model and training strategy}
+\label{sec:model}
+
+\subsection{Framing and metric}
+
+The task is a three-class classification with heavy imbalance. The assignment's metric is
+\textbf{macro-F1}, the average of the F1 scores of the three classes, which weighs each class
+equally whatever its frequency:
+\begin{equation}
+  \mathrm{F1}_c = \frac{2\,P_c\,R_c}{P_c + R_c}, \qquad
+  \text{macro-F1} = \frac{1}{3}\sum_{c} \mathrm{F1}_c ,
+\end{equation}
+where $P_c$ and $R_c$ are the precision and recall of class $c$. A model that always predicts
+\code{on_time} has an F1 of about 0.87 on that class and zero on the other two, so its macro-F1
+is about 0.29. This is the baseline that any useful model must beat.
+
+\subsection{Features}
+\label{sec:features}
+
+All feature steps are scikit-learn transformers inside one scikit-learn
+\code{Pipeline}, together with the classifier. The whole pipeline is what MLflow stores and what
+the API loads. The transformation applied in serving is therefore the one fitted in training,
+and there is no second implementation of the features to keep in sync. The pipeline has two
+feature blocks.
+
+\paragraph{Flight features} (\code{FlightFeatures}, 25 features) describe the flight itself.
+\begin{itemize}
+  \item \textbf{Departure and arrival times} become minutes since midnight plus a sine and a
+    cosine. The HHMM integers \code{2359} and \code{0001} are far apart as numbers but two minutes
+    apart in time; the circular encoding fixes that. The hour is also kept, because delays build
+    up in steps during the day.
+  \item \textbf{Calendar features:} the day of the week, the day of the month and the month, each
+    with their circular encodings. They capture the weekly traffic cycle, holidays and the
+    seasons.
+  \item \textbf{Distance.}
+  \item \textbf{Airport traffic:} the share of training flights per airport. One number separates
+    hubs from small regional airports.
+  \item \textbf{Integer codes for the categories:} airline, airports and states.
+\end{itemize}
+The scheduled duration is deliberately not used. Departure and arrival times are local times, so
+their difference is wrong whenever a flight crosses a time zone.
+
+\paragraph{Delay-history features} (\code{DelayHistoryFeatures}, 23 features) answer one
+question: \emph{how often was this airline, this airport, or this combination late in the months
+before this flight?} For each of eleven keys, two smoothed rates are computed (the share of
+flights at least 15 minutes late, and at least 60 minutes late), plus one feature for the age of
+the newest history.
+\begin{itemize}
+  \item \textbf{Eight ``recent'' keys:} airline, origin, destination, airline $\times$ origin,
+    airline $\times$ destination, origin $\times$ hour, destination $\times$ hour and airline
+    $\times$ hour. Each past month counts half as much for every six months of age.
+  \item \textbf{Three ``seasonal'' keys:} airline, origin and destination $\times$ calendar
+    month, with a 12-month half-life. They capture, for example, winter storms in Chicago or
+    summer thunderstorms in Florida.
+\end{itemize}
+For a flight in month $m$, a past month $k$ is weighted by $w_k = 0.5^{(m-k)/h}$, where $h$ is the
+half-life. With $d$ weighted delayed flights out of $n$ weighted flights for a key, and the global
+rate $p$ as a prior, the smoothed rate is
+\begin{equation}
+  r = \frac{d + A\,p}{n + A}, \qquad A = 20 .
+\end{equation}
+Three rules keep these features safe and stable.
+\begin{itemize}
+  \item \textbf{Lag.} A flight in month $m$ only sees months up to $m-1$. It never sees outcomes
+    of its own month, which would not exist at prediction time.
+  \item \textbf{Smoothing.} Each rate is pulled towards the global rate with a weight of $A = 20$
+    pseudo-flights. A key with three flights and two delays would otherwise claim a 67\,\% delay
+    rate.
+  \item \textbf{Key choice.} Route-level keys (origin $\times$ destination, and finer) were
+    removed. Most routes have only a handful of flights per month, so after smoothing their rates
+    are mostly noise.
+\end{itemize}
+
+\paragraph{Unseen categories.} Later evaluation rounds can contain airlines or airports that never
+appeared in training. The API must answer every request, so the encoders map unknown codes to
+$-1$, an unknown airport's traffic becomes 0, and a key without history gets missing values,
+which the classifier handles natively. Unit tests and a serving smoke test (\cref{sec:testing})
+check that an unknown airline and unknown airports get a class and not an error.
+
+\subsection{Validation: time order only}
+\label{sec:validation}
+
+The API always predicts flights that are newer than its training data. A random train/test split
+would let the model learn from, say, November and be tested on October, so it would see the
+future of the season it is tested on. Every split in the project is therefore \textbf{by calendar
+month and never shuffled}.
+
+Every training run holds out the newest three months as its test set, and extends the window back
+one month at a time until it holds at least 100,000 flights. We use three months rather than one
+because a single month moves too much with the weather: December alone is the hardest month of
+the year. The minimum row count protects the score when the newest months are live months with
+few labels, since macro-F1 on a few hundred flights varies by several points.
+
+For model exploration, \code{src/data/split.py} also provides an expanding-window
+cross-validation (\code{MonthlySplit}): each fold trains on all months up to a point and
+validates on the next one.
+
+\subsection{Classifier}
+
+The classifier is \textbf{LightGBM}, with 500 trees, a learning rate of 0.05, 63
+leaves per tree and balanced class weights.
+
+\paragraph{Why gradient-boosted trees.} The features mix codes, rates, cyclic encodings and counts
+on very different scales, and they interact: an airport is congested only at some hours. Boosted
+trees handle mixed scales without normalisation, learn interactions on their own, and are the
+standard strong method for tabular data of this size.
+
+\paragraph{Why LightGBM rather than scikit-learn's \code{HistGradientBoostingClassifier},} which
+earlier versions used: it handles missing values natively, which the history features of new
+airlines need; it grows trees leaf by leaf, which reaches the same loss with less memory; and it
+keeps the scikit-learn interface, so nothing else in the system had to change.
+
+The switch was made together with a feature change. The combined change scored within noise of
+the previous model, so the reasons for it are engineering ones, not a measured gain. A more
+regularised configuration was tried and did not help, so the simpler one was kept.
+
+\subsection{Which rows to train on}
+\label{sec:rows}
+
+VM1 cannot train on all 13.3 million flights. Its training container is limited to 3\,GB, so that
+a run that needs more is killed instead of MLflow and PostgreSQL. Two budgets in
+\code{params.yaml} decide what training uses: the classifier learns from the \textbf{newest
+1,000,000 flights}, live flights first; and the feature steps also see \textbf{1,000,000 older
+flights}, sampled uniformly, so that the delay history reaches back to previous months and to the
+same season of the previous year.
+
+The data is read column by column, with small integer types and categories. All 13.3 million
+rows then take about 0.35\,GB instead of 1.8\,GB.
+
+The choice of the newest rows was measured rather than assumed (\cref{tab:rows}). On
+October--December 2023, the newest million rows scored 0.367 macro-F1. A million rows spread over
+the previous year scored 0.358, even though they cover every season. The seasonal information is
+already in the history features, and recent flights reflect the current schedules. Two million
+newest rows scored slightly higher before the decision weights (\cref{sec:decision}) were tuned,
+but lower after (0.379 against 0.384), and they needed about 0.8\,GB more memory, so one million
+was kept.
+
+\begin{table}[htbp]
+\centering
+\caption{Training-row selection, macro-F1 on October--December 2023.}
+\label{tab:rows}
+\begin{tabular}{lcc}
+\toprule
+Training rows & No decision weights & Decision weights \\
+\midrule
+1\,M newest flights (kept) & 0.367 & 0.384 \\
+1\,M flights spread over the previous year & 0.358 & -- \\
+2\,M newest flights (+0.8\,GB memory) & slightly higher & 0.379 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Class imbalance and the decision rule}
+\label{sec:decision}
+
+The imbalance is handled in two places.
+
+\paragraph{During training,} balanced class weights make each class contribute equally to the
+loss. Without them, the model drifts towards predicting \code{on_time}: a model without weights
+scored 0.315 macro-F1, against 0.367 with them.
+
+\paragraph{At prediction time,} balanced training has a side effect: the model behaves as if each
+class were a third of the flights, so it predicts delays far more often than they happen. The fix
+is a \textbf{decision rule}: the predicted class is the one with the largest probability
+multiplied by a per-class weight,
+\begin{equation}
+  \hat{y} = \arg\max_{c}\; w_c\, P(c \mid x), \qquad
+  w_{\text{on\_time}} = 1, \quad
+  w_{\text{moderate}},\, w_{\text{severe}} \in \{0.30, 0.35, \dots, 1.50\},
+\end{equation}
+where the two free weights are chosen by a grid search that maximises macro-F1.
+
+The search is done on the newest month of the training rows. A preliminary model is trained
+without that month, predicts it, and the weights that maximise its macro-F1 are kept. The test
+months are never used for this, so the reported test score stays honest. For the final model
+(version 29) the weights are 0.70 for \code{moderate_delay} and 0.45 for \code{severe_delay}.
+
+The decision rule gave the clearest single gain of the project. On October--December 2023 it
+raised macro-F1 from 0.367 to 0.384. On VM1's test months (November 2023 to February 2024) it
+raised it from 0.368 to 0.377. It has a cost: the model now predicts delays less often, so fewer
+delays are caught. In version 29 the recall of \code{severe_delay} is only 5\,\%. We accepted this
+trade-off because macro-F1 is the metric of the assignment. A user who mainly wants to catch
+delays would prefer weights closer to 1 (\cref{sec:tradeoffs}).
+
+\subsection{Quality gate and refit}
+\label{sec:gate}
+
+A model is only registered if its test predictions pass a \textbf{quality gate}: a macro-F1 of at
+least 0.33, which rules out a degenerate model with a margin above the 0.29 baseline; and at
+least 1\,\% of predictions in every class, because a model could pass 0.33 while never predicting
+one of the classes. On failure, the run is logged as failed and nothing is registered, so the API
+keeps its current model.
+
+After the gate passes, the pipeline is \textbf{refit with the test months included}, and that
+refit model is the one registered and served. The test months are the newest labelled flights,
+the closest to what the API will see, and \cref{sec:rows} shows how much recent data matters. The
+test metrics logged in MLflow stay those of the model that never saw the test months. The
+predictions of that model are saved as an artifact (\code{comparison/test_window.parquet}), which
+the retraining comparison needs (\cref{sec:ct}).
+
+% =====================================================================================
+\section{Experiment tracking and the model registry}
+\label{sec:tracking}
+
+\subsection{MLflow on VM1}
+
+Every training run logs to an MLflow server on VM1:
+\begin{itemize}
+  \item \textbf{parameters:} hyperparameters, row budgets, month ranges and decision weights;
+  \item \textbf{metrics:} macro-F1, accuracy, and per-class precision, recall, F1 and predicted
+    share;
+  \item \textbf{artifacts:} the classification report, the confusion matrix, the test-window
+    predictions and the model itself;
+  \item \textbf{tags:} the data hashes, the gate result and the Git commit.
+\end{itemize}
+Each model version can thus be traced to its code, data, parameters and scores.
+
+MLflow stores its metadata in \textbf{PostgreSQL} rather than the default SQLite file. Training,
+the retraining comparison and the monitoring jobs can all write at the same time, and a database
+server handles concurrent writes safely. Artifacts are stored in a Docker volume on VM1 and
+served through the MLflow server, so clients never need direct access to the disk.
+
+Models are saved with \code{cloudpickle} and include the project's \code{src} package
+(\code{code_paths}). A registered model therefore loads anywhere, including the serving image,
+without the repository. This has a subtle consequence, which we discovered in deployment
+(\cref{sec:oldmodels}): an older model must be loaded in a separate process, or it is rebuilt
+with today's code.
+
+\subsection{Aliases, promotion and rollback}
+\label{sec:aliases}
+
+The registry uses MLflow \textbf{aliases}: \code{@staging} is the candidate built and tested by
+the delivery workflow; \code{@production} is the version the API serves; and older versions keep
+no alias, but stay available for rollback.
+
+Promotion moves the alias. It also tags the version with the promotion time and the previous
+production version, so a rollback is one command (\code{python -m src.models.registry <version>})
+followed by a redeploy.
+
+The API resolves \code{@production} to a fixed version number when it starts, and loads that
+version. \code{/health} and \code{/classify} therefore always refer to the same model, even if
+the alias moves while the API is running.
+
+On 10 December 2026, the registry held 29 versions:
+\begin{itemize}
+  \item \textbf{versions 1--13} (10--30 November): the checkpoint baseline, a
+    HistGradientBoosting model trained on a 10\,\% sample of January--May 2022 and tested on June
+    2022;
+  \item \textbf{versions 14--26} (8--9 December): the full pipeline with delay-history features,
+    the recent-rows selection and the live data;
+  \item \textbf{versions 27--29:} the LightGBM model with decision weights.
+\end{itemize}
+Version 20 served production until the final release was merged into \code{main}. That release
+runs workflows 2 and 3 on \code{main}, which train, check and promote the LightGBM model with
+decision weights in its place.
+
+% =====================================================================================
+\section{CI/CD and continuous training}
+\label{sec:cicd}
+
+\subsection{Branches and images}
+
+Development follows a simple branch flow: feature branches are merged into \code{dev} through
+pull requests; \code{dev} is merged into \code{main}, which requires one approving review; and
+only \code{main} changes production. \code{dev} runs the same training and staging steps as
+\code{main} but never promotes a model, so every change goes through a full rehearsal of the
+pipeline before it can reach production.
+
+All Docker images are built once, in the first workflow, and tagged with the commit hash. Every
+later stage pulls the image of exactly that commit, so the code that was tested is the code that
+is deployed. Pull-request builds test the Dockerfiles but push nothing, so unmerged code never
+becomes a deployable image. Dependencies are pinned in \code{uv.lock} and installed with
+\code{uv sync --frozen} in CI and in both images.
+
+\subsection{The five workflows}
+
+The pipeline consists of five GitHub Actions workflows (\cref{tab:workflows,fig:workflows}).
+
+\begin{table}[htbp]
+\centering
+\caption{The five GitHub Actions workflows.}
+\label{tab:workflows}
+\small
+\begin{tabularx}{\textwidth}{@{}c>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{2.4cm}@{}}
+\toprule
+\# & Workflow & Runs on & What it does & Result \\
+\midrule
+1 & Continuous Integration & GitHub-hosted & Ruff lint and format checks; the \code{dvc.lock} check; the unit tests; the Prometheus and Alertmanager rule tests; builds and pushes the \code{training} and \code{serving} images & tested images in GHCR \\
+2 & Continuous Delivery & VM1 & fetches the live-data pointer; trains in the training container; starts the serving image against \code{@staging}; health and sandbox inference checks & new version \code{@staging} \\
+3 & Continuous Staging & VM1 & serves \code{@staging} again and checks it; on \code{main} only, promotes it to \code{@production} & \code{@production} (on \code{main}) \\
+4 & Continuous Deployment & VM2, \code{main} only & deploys the API and the monitoring stack with Docker Compose; health and sandbox inference checks & production updated \\
+5 & Continuous Training & VM1 & retrains, compares with production, smoke-tests, and on \code{main} promotes and starts workflow 4 & retrained model in production if it wins \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=1.6cm]
+  \node[comp,text width=2.35cm] (w1) {1. Integration\\(hosted)};
+  \node[comp,text width=2.35cm,right=of w1] (w2) {2. Delivery\\(VM1)};
+  \node[comp,text width=2.35cm,right=of w2] (w3) {3. Staging\\(VM1)};
+  \node[comp,text width=2.35cm,right=of w3] (w4) {4. Deployment\\(VM2)};
+  \node[comp,text width=2.35cm,below=1.3cm of w3] (w5) {5. Continuous\\training (VM1)};
+  \node[ext,text width=2.4cm,left=1.9cm of w5] (trig) {Manual start or\\alert webhook};
+  \draw[flow] (w1) -- node[lbl,above=2pt]{success} (w2);
+  \draw[flow] (w2) -- node[lbl,above=3pt]{commit SHA} (w3);
+  \draw[flow] (w3) -- node[lbl,above=2pt]{\code{main} only} (w4);
+  \draw[flow] (trig) -- (w5);
+  \draw[flow] (w5) -| node[lbl,pos=0.75,left=2pt]{if the challenger wins} (w4);
+\end{tikzpicture}
+\caption{How the workflows start each other. Each stage passes the commit hash it tested to the
+next one, so every stage builds exactly the commit that the previous one checked.}
+\label{fig:workflows}
+\end{figure}
+
+The stages are chained in two ways: workflow 2 follows workflow 1 automatically; and each later
+stage is started by the previous one with the commit hash as an input, so each stage builds
+exactly the commit that the previous one tested, even if new commits arrived in the meantime.
+\textbf{Concurrency groups} stop two runs from using the same VM, its ports or the \code{@staging}
+alias at the same time.
+
+\subsection{Testing}
+\label{sec:testing}
+
+The repository has more than 360 automated tests, which run on every push and pull request. They
+cover preprocessing, the features (including the leakage guard and unseen categories), the
+splits, training and the quality gate, the decision rule and the comparison rules; the API,
+request validation and logging; the monitoring code and the alert rules; and the structure of the
+workflows themselves, for example that every smoke test uses sandbox traffic, and that the
+training container pulls only what training reads.
+
+The alert rules also have their own unit tests, run with \code{promtool}. They feed synthetic
+series to Prometheus and check which alerts fire. A pre-commit hook runs Ruff before every commit.
+
+Tests do not replace checks against the real system, so every stage that deploys something also
+checks it. Workflows 2 and 3 start the serving image and call \code{/health} and
+\code{/classify}. Workflow 4 does the same on VM2 after the deploy. Workflow 5 checks the new
+model inside the exact serving image that will be deployed, and sends it a flight with an unknown
+airline and unknown airports. All of these checks use sandbox traffic.
+
+\subsection{The training container}
+\label{sec:container}
+
+The training image contains Python 3.14, the locked dependencies and DVC. On VM1 it runs as the
+runner's user, with a 3\,GB memory limit and the repository mounted inside.
+
+Its entrypoint downloads \textbf{only the data that training reads}: the clean Parquet file (about
+150\,MB) and the live data. It hard-links files from the DVC cache instead of copying them, so
+each file is on disk only once, and it never runs \code{dvc repro}.
+
+This design was a direct result of deployment problems. The first version downloaded and rebuilt
+everything, which needed about 4\,GB of disk, and it rebuilt features in a way that needed far
+more memory than the container had (\cref{sec:resources}).
+
+\subsection{Continuous training and the champion--challenger comparison}
+\label{sec:ct}
+
+Workflow 5 retrains the model and replaces production only if the new model is good enough. It
+starts in two ways: by hand, with a reason; or automatically, when one of three alerts fires:
+input drift (\code{FeatureDriftDetected}), a drop of accuracy (\code{ModelF1DropVsReference}) or
+a subgroup gap (\code{SubgroupF1Gap}).
+
+For the automatic start, the alert webhook on VM2 calls GitHub's \code{workflow_dispatch} API on
+\code{main}. At most one run is started every six hours. The cooldown exists because the drift
+and accuracy signals stay set until the next measurement, and the alerts are repeated.
+
+The run has five steps:
+\begin{enumerate}
+  \item train a new version (the \textbf{challenger}) on the historical data plus all live data;
+  \item compare it with the production version (the \textbf{champion});
+  \item if the challenger wins, start it in the serving image and test it there;
+  \item promote it;
+  \item start workflow 4 to deploy it.
+\end{enumerate}
+If any step fails, production is untouched and the new version stays in the registry without an
+alias. Workflow 4 then deploys the serving image of the commit that workflow 5 ran on, which is
+the newest commit on \code{main}. Continuous training changes the model, not the code, so the
+image is the one already tested by workflows 1--3 for that commit.
+
+\paragraph{Comparing the models fairly.} The challenger is refit on every labelled month,
+including the newest ones (\cref{sec:gate}), so no labelled data is left that it has not seen.
+The comparison (\code{src/models/compare.py}) therefore judges the challenger by the predictions
+of its \textbf{pre-refit} model, the one that never saw its test months. Two rules decide.
+\begin{itemize}
+  \item \textbf{Rule 1, new months.} The champion is scored on the challenger's test flights,
+    restricted to the months after the champion's own newest training month. The challenger wins
+    if there are at least 2,000 such flights, its macro-F1 is at most 0.01 below the champion's,
+    and no airline or origin airport with at least 200 flights is more than 0.02 worse.
+
+    This is a \textbf{non-inferiority} rule, and the reason is the refit. The pre-refit
+    challenger has learned from \emph{less} recent data than the champion on those months, so it
+    can rarely be strictly better there. The benefit of retraining comes from the refit on the
+    newest months, which cannot be measured yet. The rule only stops a worse model.
+  \item \textbf{Rule 2, same months.} When there are no newer months, for example after a code
+    change on the same data, both versions are compared on the same test months. Each version's
+    test-window predictions come from a pre-refit model with the same data cutoff, so the
+    comparison is fair. Here the challenger must be \textbf{clearly better}: at least 0.005
+    macro-F1 above the champion, which is above the 0.004 that a data update alone moved scores,
+    and it must pass the same subgroup check as in rule 1. A retrain on unchanged data cannot win
+    by noise.
+\end{itemize}
+Version 29 won under rule 2 on 9 December: 0.3774 against 0.3687 for version 20, on the same test
+months (November 2023 to February 2024).
+
+The minimum sizes come from noise. Macro-F1 on 100 flights varies by about $\pm 0.05$, the size
+of the margins themselves. On 2,000 flights it varies by about $\pm 0.01$. Every decision and its
+scores are saved as tags on the challenger's version in MLflow.
+
+The comparison scores the champion in a separate, isolated Python process.
+\Cref{sec:oldmodels} explains why.
+
+% =====================================================================================
+\section{Serving}
+\label{sec:serving}
+
+The API (\code{serving/app.py}) is a FastAPI application in a Docker image, served
+by Uvicorn. It runs on VM2's port 8080 and has four endpoints: \code{POST /classify},
+\code{POST /labels}, \code{GET /health} and \code{GET /metrics} (for Prometheus).
+
+\paragraph{Input validation.} Requests are validated with Pydantic. Each flight must have the ten
+fields, with valid types, three-letter airport codes, a parseable date and valid HHMM times
+(minutes below 60, at most 2400). Invalid input returns HTTP 422 with the reason. Unknown extra
+fields are ignored, so the evaluation server can send more than we need without errors. Unseen
+airlines and airports are valid input and get a prediction (\cref{sec:features}).
+
+\paragraph{Output.} \code{/classify} returns exactly one class per flight, in input order, always
+one of the three label strings.
+
+\paragraph{Model loading and health.} At start-up the API resolves \code{@production} to a version
+number and loads that version. If loading fails, for example because MLflow is unreachable, the
+API does not crash. It stays up, \code{/health} returns HTTP 503 and \code{/classify} refuses
+requests. A crash loop would hide the cause, while a running API that reports ``not ready'' can be
+diagnosed, and the deploy checks and the \code{ModelNotReady} alert see the problem immediately.
+A new model is picked up by recreating the container, which workflow 4 does.
+
+\paragraph{Two logs.} Every request is logged twice, for two different consumers: one line per
+flight (\code{requests-<day>.jsonl} in a Docker volume), read by the monitoring jobs; and one line
+per batch (\code{active.jsonl} in a host folder), collected by VM1 for the training data
+(\cref{sec:live}). Label messages are logged both ways too. Writing to a log must never break a
+prediction, so every log write catches its own errors, and the batch log is written after the
+response is sent. \code{/labels} is the exception: it returns HTTP 500 if it cannot store the
+labels, so that the sender retries instead of losing them.
+
+\paragraph{Sandbox mode.} Every request has a \code{mode}, either \code{live} (the default) or
+\code{sandbox}. The API answers both in the same way. The mode only decides where the traffic is
+used: sandbox traffic is counted separately in the metrics and excluded from training data, drift
+detection and performance monitoring.
+
+% =====================================================================================
+\section{Monitoring, drift detection and alerting}
+\label{sec:monitoring}
+
+\subsection{What is monitored, and why at three levels}
+
+Monitoring answers three questions, in the order in which the answers become available.
+\begin{enumerate}
+  \item \textbf{Is the service working?} Is it up, is a model loaded, and how fast does it answer
+    and how often does it fail? This is known at once.
+  \item \textbf{Has the input changed?} Do the flights the API receives look like the training
+    data? This is also known at once, without labels, and it is an early warning.
+  \item \textbf{Is the model still right?} This is only known once labels arrive. It is the
+    confirmation.
+\end{enumerate}
+Each question has its own Grafana dashboard, fed by Prometheus
+(\cref{tab:dashboards}).
+
+\begin{table}[htbp]
+\centering
+\caption{The three Grafana dashboards.}
+\label{tab:dashboards}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.0cm}@{}}
+\toprule
+Dashboard & Main panels & Source \\
+\midrule
+1. API Serving Health \& Prediction Drift & scrape status, readiness, throughput, p95 latency, 5xx rate, predicted-class share against the training reference, prediction PSI & API metrics, every 15\,s \\
+2. Input Feature Drift & drifted tests, PSI / JS / KS per feature over time, time since the last drift run & \code{drift.json}, every 15\,min \\
+3. Global \& Subgroup Model Performance & label coverage, macro-F1 and accuracy per round, per-class F1, the worst 10 airlines or airports & \code{rounds/*.json}, per evaluation round \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The monitoring jobs and the API's metrics are separate on purpose. The API only exposes cheap
+counters and histograms, so monitoring adds nothing to prediction time. Everything heavy (drift
+tests, evaluation) runs in a separate container, \code{monitoring-jobs}. It writes JSON files,
+which a small exporter turns into Prometheus metrics. The JSON keys are a contract with the
+dashboards, and a unit test fails if a dashboard queries a metric that the exporter does not
+produce.
+
+\subsection{Service metrics and prediction drift}
+
+The API exposes request counts and latency histograms per endpoint; the number of predictions per
+class and mode; whether the model is ready; and, as a reference, the predicted-class shares that
+the model had on its own test set. Prometheus recording rules turn these into 15-minute class
+shares and a \textbf{prediction PSI}, which compares the live predicted-class mix with the
+reference. A change in the predicted mix is the fastest drift signal available, because it needs
+no labels and no batch job.
+
+\subsection{Input drift detection}
+\label{sec:drift}
+
+Every 15 minutes, \code{src/monitoring/drift_detection.py} compares the live inputs of the last
+seven days with a fixed sample of 10,000 training flights. The comparison uses the raw API fields
+rather than the engineered features. These are what the outside world sends, so a change in them
+is meaningful on its own, and the reference is simple to rebuild.
+
+\paragraph{Categorical fields} (airline, origin and destination) are tested with two measures.
+The \textbf{Population Stability Index} is computed over the 25 most common categories plus an
+``other'' bucket and flags drift at 0.2 or more, the usual threshold for a major
+shift. With 372 airports, most have so few requests in a window that their individual
+shares are noise, and grouping the tail keeps the index stable. The \textbf{Jensen--Shannon
+divergence} flags drift at 0.1 or more. With $a_i$ and $e_i$ the actual and expected shares of
+bucket $i$,
+\begin{equation}
+  \mathrm{PSI} = \sum_i (a_i - e_i)\,\ln\frac{a_i}{e_i}, \qquad
+  \mathrm{JS}(P\,\|\,Q) = \tfrac12\,\mathrm{KL}(P\,\|\,M) + \tfrac12\,\mathrm{KL}(Q\,\|\,M),
+  \quad M = \tfrac12 (P + Q).
+\end{equation}
+
+\paragraph{Numerical fields} (distance, scheduled departure and arrival times) are tested with the
+\textbf{Kolmogorov--Smirnov} test, whose statistic is
+\begin{equation}
+  D = \sup_x \,\bigl|F_{\text{ref}}(x) - F_{\text{live}}(x)\bigr| .
+\end{equation}
+A field is flagged only when the p-value is below 0.05 \textbf{and} $D \geq 0.1$. With hundreds of
+thousands of requests, the p-value alone flags differences far too small to matter. The threshold
+on the statistic requires the two distributions to differ by at least ten percentage points
+somewhere.
+
+The seven-day window makes the result reflect recent traffic rather than all of history. The
+reading is designed to fit next to the API on VM2. The request logs are streamed line by line,
+sandbox lines are dropped before they are parsed, and only the seven needed columns are kept. On
+a test with 300,000 logged flights, this lowered the memory needed from about 500\,MB to about
+23\,MB. Days older than eight days are compressed with gzip, which makes them about ten times
+smaller.
+
+\subsection{Performance monitoring: evaluation rounds}
+\label{sec:rounds}
+
+When labels arrive, \code{src/monitoring/evaluation.py} measures how the served model actually
+did. It matches each label to the prediction the API logged for the same flight. For live labels
+the match is exact: the label message names the batch (\code{request_id}), and the position of a
+label in its list is the flight's position in the batch. For each model version that served the
+round, it computes macro-F1, accuracy, per-class F1, the class counts and the confusion matrix;
+and the same scores for every airline and every origin airport with at least 200 labelled
+flights, the subgroup analysis the statement asks for.
+
+The results go to MLflow, as one run per model version in a \code{production_monitoring}
+experiment, and to a JSON file that dashboard 3 shows. One more number guards the measurement
+itself: \textbf{label coverage}, the share of labels that matched a logged prediction. A low
+coverage means the matching is broken, not the model, and metrics computed on a small,
+unrepresentative part of the round would mislead.
+
+The subgroup minimum of 200 flights follows the same reasoning as the comparison rule
+(\cref{sec:ct}). With hundreds of airports, a minimum of 30 flights produced subgroup scores that
+were mostly noise, and some airport was always far below the average.
+
+Rounds run \textbf{automatically once a day}, on the previous day's labels and for the model
+version that is currently served. The first round on VM2 (8 Dec) was built by hand, before this
+was automated (\cref{sec:stale}).
+
+\subsection{Alerting strategy}
+\label{sec:alerting}
+
+Alerts follow one principle: \textbf{alert on symptoms that need a human decision, not on every
+number that moves.} The path is Prometheus $\rightarrow$ Alertmanager $\rightarrow$ a webhook on
+VM2, which writes every notification to a log file and, for three alerts, can start retraining.
+Sending the alerts by email or to Discord would only need a receiver in Alertmanager's
+configuration, but it was not the focus of the project, so we did not add it.
+There are two severities:
+\begin{itemize}
+  \item \textbf{Critical:} users are affected now, or the model is below the training quality
+    gate. These are sent within 10 seconds and repeated every hour.
+  \item \textbf{Warning:} data or model health is degrading and someone should look within a day.
+    These are sent after one minute and repeated every 12 hours, because the drift and round
+    values stay set until the next measurement.
+\end{itemize}
+Inhibition rules stop follow-up alerts from piling on top of their cause. An API that is down
+also has no model and no traffic, so only the first alert is sent. \Cref{tab:alerts} lists the
+rules.
+
+{\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{4.95cm}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{1.4cm}>{\raggedright\arraybackslash}p{4.5cm}@{}}
+\caption{Alert rules, thresholds and reasons.}\label{tab:alerts}\\
+\toprule
+Alert & Fires when & Severity & Reasoning \\
+\midrule
+\endfirsthead
+\toprule
+Alert & Fires when & Severity & Reasoning \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\code{ServingApiDown} & the API cannot be scraped for 2\,min & critical & 8 missed scrapes; a normal restart does not page \\
+\code{ModelNotReady} & no model loaded for 2\,min & critical & longer than a normal model load \\
+\code{HighServerErrorRate} & $>5\,\%$ 5xx over 5\,min, at $\geq 0.1$ req/s & critical & one failing batch in twenty; the minimum rate avoids paging on 1 of 2 requests \\
+\code{PredictionDistributionShift} & live prediction PSI $> 0.2$ for 15\,min & warning & the usual PSI threshold for a major shift \\
+\code{FeatureDriftDetected} & a feature drifts for 30\,min & warning & two consecutive drift runs, so one noisy run does not fire \\
+\code{ModelF1DropVsReference} & round macro-F1 $> 0.05$ below the model's test score, $\geq 2{,}000$ flights & warning & beyond round-to-round noise at that size \\
+\code{ModelF1BelowQualityGate} & round macro-F1 $< 0.33$, $\geq 2{,}000$ flights & critical & the same floor every model must pass in training: roll back \\
+\code{SubgroupF1Gap} & an airline or airport ($\geq 200$ flights) 0.15 below the overall macro-F1 & warning & fairness: a relative gap stays meaningful when overall F1 moves \\
+\code{LowLabelCoverage} & $< 80\,\%$ of labels matched & warning & the round's metrics are not representative \\
+\code{DriftJobStale} & the drift result is missing or older than 45\,min & warning & otherwise monitoring would be blind without anyone noticing \\
+\code{MonitoringExporterDown} & the exporter is down for 5\,min & warning & same as above \\
+\end{longtable}
+}
+
+All four performance alerts only consider the model version \textbf{that is being served}. The API
+exports its version as a metric, and the alert rules join on it. A round that scored an older
+version stays visible on the dashboard, but it can no longer start a retraining or ask for a
+rollback of the current model. \Cref{sec:stale} describes the incident that led to this rule.
+
+% =====================================================================================
+\section{Observations from deployment}
+\label{sec:deployment}
+
+The system has been deployed since November 2026. The checkpoint model was registered on 10
+November. The full monitoring stack has run on VM2 since 8 December. This section reports what we
+measured on the machines (on 10 December 2026, unless another date is given) and what went wrong. Several design choices described above exist
+because of these events.
+
+\subsection{Traffic and service behaviour}
+
+The evaluation server sends batches of 1,000 flights every few minutes, in both live and sandbox
+mode, and posts the labels later. In the 24 hours before the measurement, VM2 received 193
+classification batches and 202 label messages. Since the last API restart (45 hours earlier) it
+had classified 352,000 flights, of which only 39,000 (11\,\%) were live; the rest was sandbox
+traffic. All live flights so far are from February 2024.
+
+The API itself was stable. It had been up for 45 hours with no HTTP 5xx error in the last 24
+hours. 90\,\% of the 1,000-flight batches were answered in less than one second, and the rest
+took longer (the latency histogram has no finer bucket above one second). VM2 ran its seven
+containers with about 2.8\,GB of its 3.9\,GB of memory still available and the disk at 71\,\%.
+
+\subsection{What the monitoring showed}
+
+\paragraph{Input drift.} On 10 December, drift detection compared 253,001 live flights from the
+last seven days with the training reference and found \textbf{no drifted feature}. The largest
+value was the airline PSI of 0.137, below the 0.2 threshold. The Kolmogorov--Smirnov p-values were
+tiny (down to $10^{-9}$) while the statistics stayed between 0.02 and 0.03. This is exactly the
+case the double condition in \cref{sec:drift} was designed for: with a quarter of a million
+flights, a p-value-only test would have flagged meaningless differences as drift.
+
+\paragraph{Prediction drift.} The prediction PSI behaved differently. Right after the 8 December
+deploy it peaked at 1.69, and over two days it averaged 0.27, above the 0.2 threshold. Since the
+API started, version 20 predicted 56\,\% \code{on_time}, 24\,\% \code{moderate_delay} and 20\,\%
+\code{severe_delay} on live traffic. Its own test predictions were 67\,\%, 24\,\% and 9.5\,\%, and
+only about 7\,\% of the flights in the training data are severe delays.
+
+The model was predicting far more severe delays than happen. The inputs had not drifted, so this
+was a property of the model on these months (February flights), not of the data. It is the
+behaviour that the decision rule of \cref{sec:decision} corrects: version 29 predicts
+\code{severe_delay} for 2.3\,\% of its test flights.
+
+\subsection{Resource limits}
+\label{sec:resources}
+
+Many of the problems we met came from the small machines, not from the model.
+
+\paragraph{Memory.} The first training container ran the whole DVC pipeline, including the feature
+stage, whenever the data lock was out of date. That stage needs about 9\,GB, so the container was
+killed at its 3\,GB limit (exit code 137). The fix was to never rebuild data on VM1, to check the
+lock in CI instead, and to download only what training reads (\cref{sec:dvc,sec:container}). The
+memory limit itself proved its value: the training run was killed, while MLflow, which runs next
+to it, was never affected.
+
+\paragraph{Disk on VM1.} On 8 December, VM1's disk reached 100\,\% after a day of runs, mostly
+Docker build cache and images tagged per commit; the runner could no longer write its own log. On
+10 December, an alert-triggered retraining on \code{main} failed with a confusing message
+(\code{missing data 'source': data/raw/bts_22_23.csv}). We traced it on VM1: the workspace held a
+partial file of 883\,MB out of the CSV's 1,574\,MB. The disk had filled while DVC copied the file
+out of its cache, and DVC's \code{--allow-missing} option hid the write error. Both incidents are
+fixed by the same changes: training downloads about 200\,MB instead of about 4\,GB, hard links
+keep each file on disk once, and workflows prune old images at the end.
+
+\paragraph{Disk on VM2.} The per-flight request logs grew by about 150\,MB a day, almost all
+sandbox traffic, and reached 1.6\,GB after 13 days. The monitoring jobs read them, so the logs
+threatened both disk space and memory. This led to the streamed reading and the compression of
+old days described in \cref{sec:drift}.
+
+\subsection{Code versions and old models}
+\label{sec:oldmodels}
+
+Workflow 5 compares a new model with the production model, and the first real run failed with
+\code{'FlightFeatures' object has no attribute 'encoder_'}. The production model (version 5) had
+been saved with the feature code of November, but the comparison process had already imported the
+current feature code. MLflow's bundled copy of the code is only used when no other version is
+importable, so the old model was rebuilt with the new classes and broke.
+
+The fix was to score the champion in a \textbf{separate, isolated Python process}, started outside
+the repository, which loads the model through MLflow exactly as the API does. This showed us that a
+registered model depends on the code it was saved with, so an old model should not be loaded
+next to newer code.
+
+\subsection{The stale evaluation round}
+\label{sec:stale}
+
+On 8 December we ran the first evaluation round by hand, and it scored version 5. Version 20 was
+already serving at that time. The alert \code{SubgroupF1Gap} fired immediately for 13 small
+origin airports, and the webhook started retraining on \code{main}.
+
+The retraining worked as designed: it kept the champion, because there were no labelled flights
+newer than its training data. But the round's values stay exported until the next round, and
+Alertmanager repeats warnings every 12 hours. So the same stale round started \textbf{six
+retraining runs} in three days, one every 12 hours from 8 Dec 16:18 to 11 Dec 04:38. The cooldown
+limited them, but did not stop them. Two of them (10 and 11 Dec, 04:30) failed on the full disk.
+
+Three causes combined: the round judged a model that was no longer served; subgroups were scored
+from 30 flights; and the model-level alerts needed only 100 flights. The fixes followed directly
+from these causes: the performance alerts only consider the version being served; subgroups need
+200 flights and the model-level alerts 2,000; and rounds now run automatically every day, only for
+the served version.
+
+We considered adding a waiting time (\code{for:}) to the alert rules and rejected it. A round's
+value is constant until the next round, so waiting only delays the same decision.
+
+\subsection{Other operational problems}
+
+Some problems were small and easy to fix, but only appeared in the running system.
+\begin{itemize}
+  \item \textbf{28 Nov -- 4 Dec:} the API wrote its batch logs to a folder that no cron job
+    rotated, after a path change. As a result, 224 live batches (about 224,000 labelled flights)
+    did not reach VM1. They were recovered from the old folder on 8 December. Workflow 4 now
+    refuses to deploy when the folder is missing.
+  \item \textbf{6--8 Dec:} the nightly pull ran at the same minute as a rotation and took (and
+    deleted) a half-rotated temporary file, so one batch was lost every night. The rotation now
+    goes through a separate folder, and the pull only takes complete \code{*.jsonl} files.
+  \item \textbf{8 Dec:} the first full deploy created a new, empty monitoring volume. Drift
+    detection failed every 15 minutes until the reference sample was copied in. The
+    \code{DriftJobStale} alert fired and resolved as designed.
+\end{itemize}
+Since the fixes, the nightly ingest has run every night. On 9 December it joined 265 live batches
+(including the 224 recovered), and on other nights between 19 and 51. The live training data held
+395,896 labelled flights when version 29 was trained.
+
+% =====================================================================================
+\section{Results and discussion}
+\label{sec:results}
+
+\subsection{Model results}
+
+\Cref{tab:versions} lists the main registered versions, all on the same test months (November
+2023 to February 2024, including the live February 2024 flights). Versions 1--13 are not
+comparable (they were tested on June 2022 only), so they are not in the table. The baseline of
+always predicting \code{on_time} scores about 0.29.
+
+\begin{table}[htbp]
+\centering
+\caption{Registered versions on the same test months (November 2023 to February 2024), as of 10 December 2026.}
+\label{tab:versions}
+\small
+\begin{tabular}{llccl}
+\toprule
+Version & Model & Macro-F1 & Accuracy & Note \\
+\midrule
+20 & HistGradientBoosting + delay history & 0.3687 & 0.633 & \code{@production} \\
+22--23 & same code, more live data & 0.3645 & 0.624 & \\
+24--25 & LightGBM, revised features & 0.3677 & 0.625 & \\
+27--29 & + tuned decision weights & \textbf{0.3774} & \textbf{0.744} & won comparison \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The table shows three main results.
+\begin{enumerate}
+  \item \textbf{The decision rule} gave the only clear gain: about one point of macro-F1, and
+    eleven points of accuracy.
+  \item \textbf{The change of classifier and features} stayed within noise. The same code moved by
+    0.004 between data versions (versions 20 and 22).
+  \item \textbf{Version 29 beat version 20 under rule 2} of the comparison, 0.3774 against 0.3687.
+\end{enumerate}
+
+\subsection{Discussion of the model score}
+
+A macro-F1 of about 0.38 is modest. The model only knows the schedule: airline, airports, times
+and date. The main causes of delay on a given day are the weather, earlier delays of the same
+aircraft and congestion at the airport right now, and none of them is in the API's input. The
+analysis stage computes such ``current state'' features from the data, but they cannot be served,
+because the API never receives other flights' live delays. Within that limit, the history
+features and the decision rule extract most of what the schedule can tell.
+
+The prediction drift seen in deployment (\cref{sec:deployment}) showed the main weakness of
+balanced models without a decision rule: they predict too many delays.
+
+\subsection{Trade-offs}
+\label{sec:tradeoffs}
+
+\paragraph{The decision rule optimises macro-F1 at the cost of recall} for the delay classes.
+Version 29 catches only 5\,\% of severe delays. We kept it because macro-F1 is the assignment's
+metric. The decision rule is a separate step in the pipeline, so changing the weights does not
+require retraining the classifier.
+
+\paragraph{One million training rows} is a memory limit, not an optimum. Two million newest rows
+were slightly better before the decision rule, and the machines decided.
+
+\paragraph{Non-inferiority for retraining} means a retrained model can replace a slightly better
+one, within 0.01. We accepted this because the benefit of retraining (the refit on the newest
+months) cannot be measured until later labels arrive. A strict rule would almost never let a
+retrain through.
+
+\subsection{Main challenges}
+
+The biggest challenge in this project was the size of the virtual machines. With 4\,GB of RAM
+and a 19\,GB disk, many parts of the system had to be designed around memory and disk use: the
+limit of one million training rows, the training container that only downloads the data it needs,
+the memory limits on the containers, the removal of old Docker images and the streamed reading of
+the request logs. Most of the failures we had in deployment were caused by these limits, not by
+the model.
+
+Some of our first assumptions turned out to be wrong once we measured them. Training on rows from
+the whole previous year, to cover every season, gave a lower score than training on the newest
+rows. The decision rule, which is only a few lines of code, improved the score more than the new
+classifier and the new features together.
+
+Monitoring was harder than expected because its values stay the same until the next measurement.
+An evaluation round or a drift result is not a one-time event, so an old value keeps firing the
+same alert. The incident in \cref{sec:stale} happened because an old round was treated as if it
+were new. To avoid this, every signal now records which model version it refers to and how many
+flights it is based on.
+
+Finally, several problems were hard to find because they failed silently or with an unclear
+message. We changed these cases so that they fail early and clearly: an outdated
+\code{dvc.lock} now fails the CI instead of a training run on VM1, a missing data file stops the
+training instead of being skipped, and the API reports that it is not ready instead of crashing.
+
+% =====================================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We built a complete system around a flight-delay classifier. Data and models are versioned; every
+change is tested and rehearsed on \code{dev} before it can reach production; the service is
+monitored at three levels; and retraining can be started by the monitoring itself, with
+safeguards against replacing a good model with a worse one.
+
+The model reaches 0.377 macro-F1 using schedule information only, which is a modest score but a
+clear improvement over the 0.29 baseline. The modest score reflects the limited input rather than
+the method.
+
+Most of the effort went into making the system reproducible, automated and reliable on small
+machines. The deployment showed that this effort was needed. Most incidents came from resource
+limits and from the timing of signals, not from the model. Each incident led to a concrete change:
+a check that runs earlier, a limit that protects a neighbour, or a signal that carries its
+context.
+
+% =====================================================================================
+
+\appendix
+
+% =====================================================================================
+\section{Where things are in the repository}
+\label{app:repo}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Part & Location \\
+\midrule
+Preprocessing and splits & \code{src/data/preprocess.py}, \code{src/data/split.py} \\
+Features & \code{src/features/build_features.py}, \code{src/features/delay_history.py} \\
+Training, decision rule, comparison, registry & \code{src/models/train.py}, \code{decision.py}, \code{compare.py}, \code{registry.py} \\
+Parameters & \code{params.yaml} \\
+DVC pipeline & \code{dvc.yaml}, \code{dvc.lock} \\
+API & \code{serving/app.py}, \code{serving/schemas.py}, \code{serving/request_log.py} \\
+Monitoring & \code{src/monitoring/} (drift, evaluation, live labels, request logs, exporter, alert webhook) \\
+Workflows & \code{.github/workflows/1_...} to \code{5_...} \\
+VM1 stack & \code{infrastructure/vm1_tracking/} \\
+VM2 stack, alert rules, dashboards & \code{infrastructure/vm2_production/} \\
+Design and operations documentation & \code{docs/architecture.md}, \code{docs/operations.md}, \code{docs/dvc_live.md} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}
